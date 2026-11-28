@@ -54,7 +54,7 @@ struct TransferTrace {
 }
 
 static_assert(sizeof(qcdx_alloc) == 64);
-constexpr uint64_t maxSurfaceSize = 64ull << 20;
+constexpr uint64_t maxSurfaceSize = 256ull << 20;
 
 DXGI_FORMAT allocationFormat(const qcdx_alloc& a) {
   bool srgb = a.flags & QCDX_ALLOC_F_SRGB;

@@ -127,8 +127,6 @@ namespace dxvk {
     m_properties    (memFlags),
     m_shaderStages  (util::shaderStages(createInfo.stages)),
     m_info          (createInfo) {
-    m_allocator->registerResource(this);
-
     copyFormatList(createInfo.viewFormatCount, createInfo.viewFormats);
     m_unifiedLayoutAvailable = device->features().khrUnifiedImageLayouts.unifiedImageLayouts;
 
@@ -161,6 +159,7 @@ namespace dxvk {
       ? m_info.initialLayout : m_info.layout;
 
     assignStorage(allocateStorage());
+    m_allocator->registerResource(this);
   }
 
 
@@ -177,8 +176,6 @@ namespace dxvk {
     m_info          (createInfo),
     m_stableAddress (true),
     m_globalLayout  (createInfo.initialLayout) {
-    m_allocator->registerResource(this);
-
     copyFormatList(createInfo.viewFormatCount, createInfo.viewFormats);
 
     // Create backing storage for existing image resource
@@ -187,6 +184,7 @@ namespace dxvk {
 
     VkImageCreateInfo imageInfo = getImageCreateInfo(DxvkImageUsageInfo());
     assignStorage(m_allocator->importImageResource(imageInfo, allocationInfo, imageHandle));
+    m_allocator->registerResource(this);
   }
 
 
@@ -358,6 +356,9 @@ namespace dxvk {
   Rc<DxvkResourceAllocation> DxvkImage::assignStorageWithUsage(
           Rc<DxvkResourceAllocation>&& resource,
     const DxvkImageUsageInfo&         usageInfo) {
+    if (unlikely(!resource))
+      throw DxvkError("DxvkImage: Failed to allocate image memory");
+
     Rc<DxvkResourceAllocation> old = std::move(m_storage);
 
     // Self-assignment is possible here if we

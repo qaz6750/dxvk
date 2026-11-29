@@ -19,7 +19,7 @@ void APIENTRY discardView(D3D10DDI_HDEVICE h, D3D11DDI_HANDLETYPE type, void* ha
   const auto surface = target->shared;
   if (!surface || surface->transferring || device->rotationActive || device->suppressCommands || (count && !rects)) return;
   const auto extent = surface->allocation.clip(SurfaceRect::full());
-  if (extent.empty()) return;
+  if (extent.empty() || surface->allocation.layout()->format == QCDX_FORMAT_NV12) return;
   if (count) {
     const auto covers = [&](const RECT& r) {
       return r.left <= 0 && r.top <= 0 && r.right >= LONG(extent.right) && r.bottom >= LONG(extent.bottom);
@@ -59,7 +59,11 @@ void APIENTRY clearView1(D3D10DDI_HDEVICE h, D3D11DDI_HANDLETYPE type, void* han
           bounds.include({UINT(std::max(0L, r.left)), UINT(std::max(0L, r.top)), UINT(r.right), UINT(r.bottom)});
       }
       if (!wroteSharedRegion(device, surface, surface->allocation.clip(bounds))) return;
-    } else wroteSharedSurface(device, surface);
+    } else {
+      if (surface && surface->allocation.layout() && surface->allocation.layout()->format == QCDX_FORMAT_NV12
+          && !readSharedSurface(device, surface)) return;
+      wroteSharedSurface(device, surface);
+    }
   } else if (type == D3D10DDI_HT_DEPTHSTENCILVIEW) {
     auto depth = static_cast<DepthView*>(handle);
     if (depth->owner == device) view = depth->backend;
@@ -75,6 +79,8 @@ template<typename Request>
 HRESULT APIENTRY offerOrReclaim(Request* args) {
   if (!args || !args->hDevice || !args->Resources || !args->pResources) return E_INVALIDARG;
   const auto request = *args;
+  if constexpr (std::is_same_v<Request, DXGI_DDI_ARG_OFFERRESOURCES1>)
+    if (request.Flags.Reserved) return E_INVALIDARG;
   DeviceOperation operation(reinterpret_cast<void*>(request.hDevice));
   if (!operation.owner) return DXGI_ERROR_DEVICE_REMOVED;
   dxvk::umd::RuntimeService::Scope scope(operation.owner->service.get());
@@ -89,27 +95,43 @@ HRESULT APIENTRY offerOrReclaim(Request* args) {
       for (const auto& p : participants) {
         if (p.handle) handles.push_back(p.handle);
       }
-      std::vector<BOOL> discarded;
+      std::vector<D3DDDI_RECLAIM_RESULT> results;
       if (!handles.empty()) {
         const UINT count = UINT(handles.size());
         if constexpr (std::is_same_v<Request, DXGI_DDI_ARG_OFFERRESOURCES>) {
-          hr = device->memory.offer({nullptr, handles.data(), count, request.Priority});
+          hr = device->memory.offer(D3DDDICB_OFFERALLOCATIONS{nullptr, handles.data(), count, request.Priority});
+        } else if constexpr (std::is_same_v<Request, DXGI_DDI_ARG_OFFERRESOURCES1>) {
+          hr = device->memory.offer(D3DDDICB_OFFERALLOCATIONS2{nullptr, handles.data(), count, request.Priority, request.Flags});
+        } else if constexpr (std::is_same_v<Request, DXGI_DDI_ARG_RECLAIMRESOURCES1>) {
+          results.resize(count);
+          D3DDDICB_RECLAIMALLOCATIONS3 reclaim = {0, count, nullptr, handles.data(), results.data()};
+          hr = device->memory.reclaim(reclaim);
+          if (hr == S_OK && std::any_of(results.begin(), results.end(), [](auto value) {
+            return value != D3DDDI_RECLAIM_RESULT_OK && value != D3DDDI_RECLAIM_RESULT_DISCARDED
+                && value != D3DDDI_RECLAIM_RESULT_NOT_COMMITTED;
+          })) return E_FAIL;
         } else {
-          discarded.resize(count);
-          hr = device->memory.reclaim({nullptr, handles.data(), discarded.data(), count});
+          std::vector<BOOL> discarded(count);
+          hr = device->memory.reclaim(D3DDDICB_RECLAIMALLOCATIONS{nullptr, handles.data(), discarded.data(), count});
+          if (hr == S_OK)
+            for (BOOL lost : discarded)
+              results.push_back(lost ? D3DDDI_RECLAIM_RESULT_DISCARDED : D3DDDI_RECLAIM_RESULT_OK);
         }
         if (hr != S_OK) return hr;
       }
       std::lock_guard<std::mutex> lock(resourceStorageMutex);
       if (!allocationsLiveLocked(device, participants)) return DXGI_ERROR_DEVICE_REMOVED;
-      if constexpr (std::is_same_v<Request, DXGI_DDI_ARG_RECLAIMRESOURCES>) {
+      if constexpr (std::is_same_v<Request, DXGI_DDI_ARG_RECLAIMRESOURCES>
+                 || std::is_same_v<Request, DXGI_DDI_ARG_RECLAIMRESOURCES1>) {
         size_t nextHandle = 0;
         for (size_t i = 0; i < participants.size(); ++i) {
           const auto& p = participants[i];
-          const BOOL lost = p.handle ? discarded[nextHandle++] : FALSE;
+          const auto result = p.handle ? results[nextHandle++] : D3DDDI_RECLAIM_RESULT_OK;
           auto resource = static_cast<Resource*>(p.storage);
-          if (lost && resource->shared) dxvk::umd::invalidateSharedSurface(*resource->shared);
-          if (request.pDiscarded) request.pDiscarded[i] = lost;
+          if (result != D3DDDI_RECLAIM_RESULT_OK && resource->shared) dxvk::umd::invalidateSharedSurface(*resource->shared);
+          if constexpr (std::is_same_v<Request, DXGI_DDI_ARG_RECLAIMRESOURCES1>) {
+            if (request.pResults) request.pResults[i] = result;
+          } else if (request.pDiscarded) request.pDiscarded[i] = result != D3DDDI_RECLAIM_RESULT_OK;
         }
       }
       return S_OK;

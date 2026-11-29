@@ -4,27 +4,31 @@
 
 namespace dxvk::umd {
 
+inline constexpr UINT64 nativeVersions[] = {
+  D3DWDDM2_7_DDI_SUPPORTED, D3DWDDM2_6_DDI_SUPPORTED, D3DWDDM2_5_DDI_SUPPORTED,
+  D3DWDDM2_4_DDI_SUPPORTED, D3DWDDM2_3_DDI_SUPPORTED, D3DWDDM2_2_DDI_SUPPORTED,
+  D3DWDDM2_1_DDI_SUPPORTED, D3DWDDM2_0_DDI_SUPPORTED, D3D11_1_DDI_SUPPORTED,
+  D3D11_0_DDI_SUPPORTED, D3D11_0_7_DDI_SUPPORTED, D3D10_0_DDI_SUPPORTED, D3D10_0_7_DDI_SUPPORTED,
+};
+
 inline bool isD3D10Interface(UINT version) noexcept {
   return version == D3D10_0_DDI_INTERFACE_VERSION || version == D3D10_0_7_DDI_INTERFACE_VERSION;
 }
 
 inline bool supportedNativeInterface(UINT interfaceVersion, UINT version, UINT flags) noexcept {
-  if (isD3D10Interface(interfaceVersion)) {
-    const UINT build = interfaceVersion == D3D10_0_DDI_INTERFACE_VERSION
-        ? D3D10_0_DDI_BUILD_VERSION : D3D10_0_7_DDI_BUILD_VERSION;
-    return (version >> 16) >= build && !(flags & ~D3D10DDI_CREATEDEVICE_FLAG_DISABLE_EXTRA_THREAD_CREATION);
-  }
-  UINT build;
-  switch (interfaceVersion) {
-    case D3D11_1_DDI_INTERFACE_VERSION: build = D3D11_1_DDI_BUILD_VERSION; break;
-    case D3D11_0_DDI_INTERFACE_VERSION: build = D3D11_0_DDI_BUILD_VERSION; break;
-    case D3D11_0_7_DDI_INTERFACE_VERSION: build = D3D11_0_7_DDI_BUILD_VERSION; break;
-    default: return false;
-  }
+  bool supported = false;
+  for (const UINT64 entry : nativeVersions)
+    if (UINT(entry >> 32) == interfaceVersion && (version >> 16) >= (UINT(entry) >> 16)) {
+      supported = true;
+      break;
+    }
+  if (!supported) return false;
+  if (isD3D10Interface(interfaceVersion))
+    return !(flags & ~D3D10DDI_CREATEDEVICE_FLAG_DISABLE_EXTRA_THREAD_CREATION);
   constexpr UINT allowed = D3D10DDI_CREATEDEVICE_FLAG_DISABLE_EXTRA_THREAD_CREATION
     | D3D11DDI_CREATEDEVICE_FLAG_SINGLETHREADED
     | D3D11DDI_CREATEDEVICE_FLAG_3DPIPELINESUPPORT_MASK;
-  return (version >> 16) >= build && !(flags & ~allowed)
+  return !(flags & ~allowed)
       && D3D11DDI_EXTRACT_3DPIPELINELEVEL_FROM_FLAGS(flags) == D3D11DDI_3DPIPELINELEVEL_10_0;
 }
 

@@ -67,6 +67,7 @@ struct Device {
   ComPtr<ID3D11DeviceContext1> context1;
   ComPtr<ID3D11Query> predicate;
   ComPtr<ID3D11Texture2D> rotationScratch;
+  bool rotationUsedSinceTrim = false;
   std::atomic<bool> rotationActive{false};
   std::atomic<bool> presentActive{false};
   std::atomic<dxvk::umd::SharedSurface*> resolvingShared{nullptr};
@@ -206,9 +207,11 @@ struct DeviceOperation {
 thread_local DeviceOperation* DeviceOperation::current = nullptr;
 void APIENTRY flush(D3D10DDI_HDEVICE h);
 BOOL APIENTRY flush1(D3D10DDI_HDEVICE h, UINT flags);
+BOOL APIENTRY flushContexts(D3D10DDI_HDEVICE h, UINT type, UINT flags);
 template<auto function> constexpr bool isFlushEntry = false;
 template<> constexpr bool isFlushEntry<&flush> = true;
 template<> constexpr bool isFlushEntry<&flush1> = true;
+template<> constexpr bool isFlushEntry<&flushContexts> = true;
 
 // All published D3D device entries pass through this typed WDK-ABI wrapper.
 // Thread-local operation lookup preserves the old owner when a callback
@@ -757,6 +760,9 @@ void wroteSharedSurface(Device* device, const std::shared_ptr<dxvk::umd::SharedS
 bool wroteSharedRegion(Device* device, const std::shared_ptr<dxvk::umd::SharedSurface>& surface,
     SurfaceRect area) {
   if (!surface) return true;
+  if (surface->allocation.layout() && surface->allocation.layout()->format == QCDX_FORMAT_NV12)
+    area = SurfaceRect::full(); // An RTV can address the subsampled chroma plane.
+  area = surface->allocation.clip(area);
   if (!readSharedSurface(device, surface, area)) return false;
   dxvk::umd::sharedWroteRegion(surface->state, area);
   return true;
@@ -768,7 +774,7 @@ bool sharedSurfaceShape(const D3D10DDIARG_CREATERESOURCE& args) {
       && args.MipLevels == 1 && args.ArraySize == 1
       && args.SampleDesc.Count == 1 && !args.SampleDesc.Quality
       && args.Usage == D3D10_DDI_USAGE_DEFAULT && !args.MapFlags
-      && (args.Format == DXGI_FORMAT_A8_UNORM
+      && (args.Format == DXGI_FORMAT_NV12 || args.Format == DXGI_FORMAT_A8_UNORM
         || dxvk::umd::presentStorageFormat(args.Format) != DXGI_FORMAT_UNKNOWN);
 }
 
@@ -776,13 +782,13 @@ bool sharedSurfaceShape(const D3D10DDIARG_CREATERESOURCE& args) {
 // Runs after the cache exists, so a failure here leaves the caller to destroy
 // exactly what it staged.
 HRESULT createSharedResource(Device* device, Resource* resource,
-    const D3D10DDIARG_CREATERESOURCE& args, HANDLE runtime, bool primary) {
+    const D3D10DDIARG_CREATERESOURCE& args, HANDLE runtime, bool primary, bool capture) {
   if (!device->memory.available() || !runtime) return DXGI_ERROR_UNSUPPORTED;
   auto surface = std::make_shared<dxvk::umd::SharedSurface>();
   HRESULT hr = resource->backend.As(&surface->cache);
   if (FAILED(hr)) return hr;
   hr = device->memory.allocate(surface->allocation, runtime,
-    args.pMipInfoList[0].TexelWidth, args.pMipInfoList[0].TexelHeight, args.Format, primary);
+    args.pMipInfoList[0].TexelWidth, args.pMipInfoList[0].TexelHeight, args.Format, primary, capture);
   if (FAILED(hr)) return hr;
   if (args.pInitialDataUP) {
     // The cache already holds the caller's pixels while the allocation is
@@ -843,12 +849,19 @@ HRESULT openResourceData(Device* device, const D3D10DDIARG_OPENRESOURCE* args,
     desc.SampleDesc.Count = 1;
     desc.Usage = D3D11_USAGE_DEFAULT;
     desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    if (format == DXGI_FORMAT_NV12) {
+      // Capture consumers sample the producer's planes. The surface is
+      // neither a primary nor a render target merely because it was opened.
+      desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    }
     hr = dxvk::umd::createSharedTexture(device->backend.Get(), desc, nullptr, &surface->cache);
     if (FAILED(hr)) return hr;
     resource->backend = surface->cache;
-    resource->nativeBindFlags = D3D10_DDI_BIND_SHADER_RESOURCE | D3D10_DDI_BIND_RENDER_TARGET;
-    resource->present = std::make_shared<PresentSurface>();
-    resource->present->shared = surface;
+    resource->nativeBindFlags = desc.BindFlags;
+    if (dxvk::umd::presentStorageFormat(format) != DXGI_FORMAT_UNKNOWN) {
+      resource->present = std::make_shared<PresentSurface>();
+      resource->present->shared = surface;
+    }
     if (dxvk::umd::primaryAllocation(info)) resource->nativeBindFlags |= D3D10_DDI_BIND_PRESENT;
     trackSharedSurface(device, surface);
     resource->shared = std::move(surface);
@@ -858,7 +871,7 @@ HRESULT openResourceData(Device* device, const D3D10DDIARG_OPENRESOURCE* args,
 }
 HRESULT createResourceData(Device* device,
     const D3D10DDIARG_CREATERESOURCE* args, Resource* resource,
-    D3D10DDI_HRTRESOURCE runtime, bool cubeArrays10_1 = false) {
+    D3D10DDI_HRTRESOURCE runtime, bool cubeArrays10_1 = false, bool capture = false) {
   resource->owner = device;
   resource->nativeFormat = args ? args->Format : DXGI_FORMAT_UNKNOWN;
   UINT miscFlags = 0;
@@ -978,7 +991,7 @@ HRESULT createResourceData(Device* device,
       if (FAILED(hr)) resource->backend.Reset();
     }
     if (hr == S_OK && linearBacking) {
-      hr = createSharedResource(device, resource, *args, runtime.handle, primary.scanout);
+      hr = createSharedResource(device, resource, *args, runtime.handle, primary.scanout, capture);
       if (FAILED(hr)) { resource->shared.reset(); resource->backend.Reset(); }
       else if (presentable) {
         resource->present = std::make_shared<PresentSurface>();
@@ -1333,10 +1346,11 @@ void APIENTRY destroyTarget(D3D10DDI_HDEVICE h, D3D10DDI_HRENDERTARGETVIEW targe
 void APIENTRY clearTarget(D3D10DDI_HDEVICE h, D3D10DDI_HRENDERTARGETVIEW target, FLOAT color[4]) {
   auto device = get(h);
   if (!owned(device, get(target))) return;
+  auto surface = get(target)->shared;
+  if (surface && surface->allocation.layout() && surface->allocation.layout()->format == QCDX_FORMAT_NV12
+      && !readSharedSurface(device, surface)) return; // A planar RTV clears only one plane.
   device->context->ClearRenderTargetView(get(target)->backend.Get(), color);
-  // A shared surface is one mip of one slice, so its view is the whole image
-  // and this clear defines all of it. No refresh is owed.
-  wroteSharedSurface(device, get(target)->shared);
+  wroteSharedSurface(device, surface);
 }
 SIZE_T APIENTRY depthViewSize(D3D10DDI_HDEVICE, const D3D10DDIARG_CREATEDEPTHSTENCILVIEW*) {
   return sizeof(DepthView);
@@ -1527,7 +1541,7 @@ bool subresourceInfo(Resource* resource, UINT index, SubresourceInfo& info,
     // BC metadata is opt-in. Uploads and regional copies each validate their
     // own byte span or source/destination block geometry.
     if (allowBlockCompressed) info.blockBytes = dxvk::umd::transferBlockBytes(info.format);
-    return info.texelBytes != 0 || info.blockBytes != 0;
+    return info.texelBytes != 0 || info.blockBytes != 0 || info.format == DXGI_FORMAT_NV12;
   }
   if (info.dimension == D3D11_RESOURCE_DIMENSION_TEXTURE3D) {
     ComPtr<ID3D11Texture3D> texture;
@@ -1579,7 +1593,8 @@ void APIENTRY copyRegion1(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE dst, UINT dstIn
     device->error(E_INVALIDARG); return;
   }
   if (box.left == box.right || box.top == box.bottom || box.front == box.back) return;
-  if ((!device->context1 && get(src)->backend.Get() == get(dst)->backend.Get() && srcIndex == dstIndex)
+  if ((source.format == DXGI_FORMAT_NV12 && ((x | y | box.left | box.right | box.top | box.bottom) & 1))
+      || (!device->context1 && get(src)->backend.Get() == get(dst)->backend.Get() && srcIndex == dstIndex)
       || ((source.blockBytes || destination.blockBytes)
         && (source.dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D
           || source.blockBytes != destination.blockBytes || source.samples != 1 || destination.samples != 1
@@ -1651,7 +1666,12 @@ void APIENTRY updateResource1(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE dst, UINT i
   // callers before the backend can read rows from runtime-owned source data.
   const uint64_t addressable = source
     ? uint64_t(UINTPTR_MAX) - reinterpret_cast<uintptr_t>(source) + 1 : 0;
-  const bool validSpan = destination.blockBytes
+  const UINT height = box.bottom - box.top;
+  const bool planar = destination.format == DXGI_FORMAT_NV12;
+  if (planar && ((box.left | box.top | box.right | box.bottom) & 1)) { device->error(E_INVALIDARG); return; }
+  const bool validSpan = planar
+    ? dxvk::umd::uploadSpan(box.right - box.left, height + height / 2, 1, rowPitch, true, addressable, requiredBytes)
+    : destination.blockBytes
     ? dxvk::umd::uploadBlockSpan(destination.width, destination.height,
         {box.left, box.top, box.right, box.bottom}, destination.blockBytes,
         rowPitch, addressable, requiredBytes)
@@ -2081,7 +2101,10 @@ void APIENTRY createRasterizer(D3D10DDI_HDEVICE h, const Desc* args,
   auto object = new (out.pDrvPrivate) Rasterizer();
   object->owner = device;
   if (!args) { device->error(E_INVALIDARG); return; }
-  if constexpr (std::is_same_v<Desc, D3D11_1_DDI_RASTERIZER_DESC>) {
+  if constexpr (std::is_same_v<Desc, D3DWDDM2_0DDI_RASTERIZER_DESC>) {
+    if (args->ConservativeRasterizationMode) { device->error(E_INVALIDARG); return; }
+  }
+  if constexpr (!std::is_same_v<Desc, D3D10_DDI_RASTERIZER_DESC>) {
     if (args->ForcedSampleCount) {
       ComPtr<ID3D11Device1> backend;
       ComPtr<ID3D11RasterizerState1> rasterizer;
@@ -2622,6 +2645,7 @@ HRESULT rotateResourceData(Device* device, DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITI
       if (device->retired) return DXGI_ERROR_DEVICE_REMOVED;
       device->rotationScratch = scratch;
     }
+    device->rotationUsedSinceTrim = true;
     const HRESULT hr = dxvk::umd::submitPrivateTransfer(backend.Get(), context.Get(), stillLive,
       [&](ID3D11DeviceContext* commands) -> HRESULT {
         commands->CopyResource(scratch.Get(), chain.front().texture.Get());
@@ -3103,7 +3127,8 @@ HRESULT publishPresentData(Device* device, DXGI_DDI_HRESOURCE storage, bool prim
 
 HRESULT presentData(Device* device, DXGI_DDI_ARG_PRESENT* args) {
   if (args->SrcSubResourceIndex || args->DstSubResourceIndex || !args->pDXGIContext
-      || (args->Flags.Value != 1 && args->Flags.Value != 2)) return E_INVALIDARG;
+      || args->Flags.Blt == args->Flags.Flip || args->Flags.PreferRight || args->Flags.TemporaryMono
+      || args->Flags.AllowTearing || args->Flags.AllowFlexibleRefresh || args->Flags.Reserved) return E_INVALIDARG;
   auto target = reinterpret_cast<Resource*>(args->hDstResource);
   std::shared_ptr<dxvk::umd::RuntimeAllocation> destination;
   std::shared_ptr<const char> reservation;
@@ -3185,13 +3210,23 @@ namespace {
 #include "umd_d3d11_ddi.inl"
 #include "umd_d3d11_shader.inl"
 #include "umd_d3d11_1_ddi.inl"
+#include "umd_wddm_ddi.inl"
 
 template<typename Table>
 void populateDeviceFunctions(Table* table) {
-  constexpr bool extended = std::is_same_v<Table, D3D11_1DDI_DEVICEFUNCS>;
+  constexpr bool modern = wddmDeviceTable<Table>;
+  constexpr bool extended = modern || std::is_same_v<Table, D3D11_1DDI_DEVICEFUNCS>;
   using Signature = std::conditional_t<extended, D3D11_1DDIARG_STAGE_IO_SIGNATURES, D3D10DDIARG_STAGE_IO_SIGNATURES>;
-  using Raster = std::conditional_t<extended, D3D11_1_DDI_RASTERIZER_DESC, D3D10_DDI_RASTERIZER_DESC>;
+  using Raster = std::conditional_t<modern, D3DWDDM2_0DDI_RASTERIZER_DESC,
+    std::conditional_t<extended, D3D11_1_DDI_RASTERIZER_DESC, D3D10_DDI_RASTERIZER_DESC>>;
   *table = {};
+  if constexpr (modern) table->pfnGetResourceLayout = deviceEntry<getResourceLayout>;
+  if constexpr (modern && !std::is_same_v<Table, D3DWDDM2_0DDI_DEVICEFUNCS>) {
+    table->pfnAcquireResource = resourceToken<true>;
+    table->pfnReleaseResource = resourceToken<false>;
+  }
+  if constexpr (std::is_same_v<Table, D3DWDDM2_6DDI_DEVICEFUNCS>)
+    table->pfnQueryScanoutCaps = deviceEntry<queryScanout>;
   table->pfnDestroyResource = deviceEntry<destroyResource>;
   table->pfnCalcPrivateOpenedResourceSize = deviceEntry<openedResourceSize>;
   table->pfnOpenResource = deviceEntry<openResource>;
@@ -3208,7 +3243,9 @@ void populateDeviceFunctions(Table* table) {
   table->pfnVsSetSamplers = deviceEntry<setSamplers<dxvk::umd::ShaderStage::Vertex>>;
   table->pfnGsSetSamplers = deviceEntry<setSamplers<dxvk::umd::ShaderStage::Geometry>>;
   table->pfnPsSetSamplers = deviceEntry<setSamplers<dxvk::umd::ShaderStage::Pixel>>;
-  table->pfnCalcPrivateRenderTargetViewSize = deviceEntry<targetSize>;
+  if constexpr (modern)
+    table->pfnCalcPrivateRenderTargetViewSize = deviceEntry<viewStorageSize<RenderTarget, D3DWDDM2_0DDIARG_CREATERENDERTARGETVIEW>>;
+  else table->pfnCalcPrivateRenderTargetViewSize = deviceEntry<targetSize>;
   table->pfnDestroyRenderTargetView = deviceEntry<destroyTarget>;
   table->pfnClearRenderTargetView = deviceEntry<clearTarget, true>;
   table->pfnDestroyDepthStencilView = deviceEntry<destroyDepthView>;
@@ -3219,13 +3256,16 @@ void populateDeviceFunctions(Table* table) {
   table->pfnSetDepthStencilState = deviceEntry<setDepthState>;
   table->pfnResourceCopy = deviceEntry<copyResource, true>;
   table->pfnResourceResolveSubresource = deviceEntry<resolveResource, true>;
-  table->pfnCheckFormatSupport = deviceEntry<checkFormat>;
-  table->pfnCheckMultisampleQualityLevels = deviceEntry<checkMultisample>;
+  if constexpr (modern) table->pfnCheckFormatSupport = deviceEntry<checkCaptureFormat>;
+  else table->pfnCheckFormatSupport = deviceEntry<checkFormat>;
+  if constexpr (modern) table->pfnCheckMultisampleQualityLevels = deviceEntry<checkSampleQuality>;
+  else table->pfnCheckMultisampleQualityLevels = deviceEntry<checkMultisample>;
   if constexpr (extended) {
     table->pfnResourceCopyRegion = deviceEntry<copyRegion1, true>;
     table->pfnResourceUpdateSubresourceUP = deviceEntry<updateResource1, true>;
     table->pfnDefaultConstantBufferUpdateSubresourceUP = deviceEntry<updateResource1, true>;
-    table->pfnFlush = deviceEntry<flush1>;
+    if constexpr (modern) table->pfnFlush = deviceEntry<flushContexts>;
+    else table->pfnFlush = deviceEntry<flush1>;
     table->pfnDiscard = deviceEntry<discardView>;
     table->pfnClearView = deviceEntry<clearView1, true>;
     table->pfnCheckDirectFlipSupport = deviceEntry<checkDirectFlip>;
@@ -3236,8 +3276,13 @@ void populateDeviceFunctions(Table* table) {
     table->pfnResourceUpdateSubresourceUP = deviceEntry<updateResource, true>;
     table->pfnDefaultConstantBufferUpdateSubresourceUP = deviceEntry<updateResource, true>;
   }
-  table->pfnCalcPrivateQuerySize = deviceEntry<querySize>;
-  table->pfnCreateQuery = deviceEntry<createQuery>;
+  if constexpr (modern) {
+    table->pfnCalcPrivateQuerySize = deviceEntry<viewStorageSize<RegisteredChildPrivate, D3DWDDM2_0DDIARG_CREATEQUERY>>;
+    table->pfnCreateQuery = deviceEntry<createContextQuery>;
+  } else {
+    table->pfnCalcPrivateQuerySize = deviceEntry<querySize>;
+    table->pfnCreateQuery = deviceEntry<createQuery>;
+  }
   table->pfnDestroyQuery = deviceEntry<destroyQuery>;
   table->pfnQueryBegin = deviceEntry<beginQuery>;
   table->pfnQueryEnd = deviceEntry<endQuery>;
@@ -3308,7 +3353,10 @@ void populateDeviceFunctions(Table* table) {
     table->pfnCreateBlendState = deviceEntry<createBlend>;
     table->pfnRelocateDeviceFuncs = deviceEntry<relocateDeviceFunctions>;
   } else {
-    table->pfnCreateRenderTargetView = deviceEntry<createTargetCubeArrays>;
+    if constexpr (modern)
+      table->pfnCreateRenderTargetView = deviceEntry<createPlaneView<D3D10DDIARG_CREATERENDERTARGETVIEW,
+        D3DWDDM2_0DDIARG_CREATERENDERTARGETVIEW, D3D10DDI_HRENDERTARGETVIEW, D3D10DDI_HRTRENDERTARGETVIEW, createTargetCubeArrays>>;
+    else table->pfnCreateRenderTargetView = deviceEntry<createTargetCubeArrays>;
     using Blend = std::conditional_t<extended, D3D11_1_DDI_BLEND_DESC, D3D10_1_DDI_BLEND_DESC>;
     using Tessellation = std::conditional_t<extended, D3D11_1DDIARG_TESSELLATION_IO_SIGNATURES, D3D11DDIARG_TESSELLATION_IO_SIGNATURES>;
     table->pfnCalcPrivateBlendStateSize = deviceEntry<blendSize10_1<Blend>>;
@@ -3323,9 +3371,15 @@ void populateDeviceFunctions(Table* table) {
     table->pfnPsSetShader = deviceEntry<setShader11<dxvk::umd::ShaderStage::Pixel>>;
     table->pfnGsSetShader = deviceEntry<setShader11<dxvk::umd::ShaderStage::Geometry>>;
     table->pfnIaSetTopology = deviceEntry<setTopology11>;
-    table->pfnCreateResource = deviceEntry<createResource11>;
-    table->pfnCalcPrivateShaderResourceViewSize = deviceEntry<shaderViewSize11>;
-    table->pfnCreateShaderResourceView = deviceEntry<createShaderView11>;
+    if constexpr (modern) table->pfnCreateResource = deviceEntry<createLayoutResource>;
+    else table->pfnCreateResource = deviceEntry<createResource11>;
+    if constexpr (modern)
+      table->pfnCalcPrivateShaderResourceViewSize = deviceEntry<viewStorageSize<ShaderView, D3DWDDM2_0DDIARG_CREATESHADERRESOURCEVIEW>>;
+    else table->pfnCalcPrivateShaderResourceViewSize = deviceEntry<shaderViewSize11>;
+    if constexpr (modern)
+      table->pfnCreateShaderResourceView = deviceEntry<createPlaneView<D3D11DDIARG_CREATESHADERRESOURCEVIEW,
+        D3DWDDM2_0DDIARG_CREATESHADERRESOURCEVIEW, D3D10DDI_HSHADERRESOURCEVIEW, D3D10DDI_HRTSHADERRESOURCEVIEW, createShaderView11>>;
+    else table->pfnCreateShaderResourceView = deviceEntry<createShaderView11>;
     table->pfnCalcPrivateDepthStencilViewSize = deviceEntry<depthViewSize11>;
     table->pfnCreateDepthStencilView = deviceEntry<createDepthView11>;
     table->pfnCalcPrivateGeometryShaderWithStreamOutput = deviceEntry<geometryStreamSize11<Signature>>;
@@ -3356,8 +3410,13 @@ void populateDeviceFunctions(Table* table) {
     table->pfnDsSetShaderWithIfaces = deviceEntry<setShaderWithInterfaces11<dxvk::umd::ShaderStage::Domain>>;
     table->pfnCsSetShaderWithIfaces = deviceEntry<setShaderWithInterfaces11<dxvk::umd::ShaderStage::Compute>>;
     table->pfnCreateComputeShader = deviceEntry<createComputeShader11>;
-    table->pfnCalcPrivateUnorderedAccessViewSize = deviceEntry<unorderedViewSize>;
-    table->pfnCreateUnorderedAccessView = deviceEntry<createUnorderedView>;
+    if constexpr (modern)
+      table->pfnCalcPrivateUnorderedAccessViewSize = deviceEntry<viewStorageSize<UnorderedView, D3DWDDM2_0DDIARG_CREATEUNORDEREDACCESSVIEW>>;
+    else table->pfnCalcPrivateUnorderedAccessViewSize = deviceEntry<unorderedViewSize>;
+    if constexpr (modern)
+      table->pfnCreateUnorderedAccessView = deviceEntry<createPlaneView<D3D11DDIARG_CREATEUNORDEREDACCESSVIEW,
+        D3DWDDM2_0DDIARG_CREATEUNORDEREDACCESSVIEW, D3D11DDI_HUNORDEREDACCESSVIEW, D3D11DDI_HRTUNORDEREDACCESSVIEW, createUnorderedView>>;
+    else table->pfnCreateUnorderedAccessView = deviceEntry<createUnorderedView>;
     table->pfnDestroyUnorderedAccessView = deviceEntry<destroyUnorderedView>;
     table->pfnClearUnorderedAccessViewUint = deviceEntry<clearUnorderedUint, true>;
     table->pfnClearUnorderedAccessViewFloat = deviceEntry<clearUnorderedFloat, true>;
@@ -3400,7 +3459,7 @@ HRESULT createDdiDevice(const dxvk::umd::AdapterIdentity& adapter, D3D10DDIARG_C
   if constexpr (isD3D11) device->callbacks11 = callbacks;
   else device->callbacks10 = callbacks;
   device->memory.initialize(native->hRTDevice.handle, *native->pKTCallbacks,
-    native->DXGIBaseDDI.pDXGIBaseCallbacks, adapter.gpuPublish);
+    native->DXGIBaseDDI.pDXGIBaseCallbacks, adapter.gpuPublish, native->Interface >= D3DWDDM2_1_DDI_INTERFACE_VERSION);
 
   const HRESULT hr = device->service->run([&] {
     const bool disableExtraThreads = native->Flags & D3D10DDI_CREATEDEVICE_FLAG_DISABLE_EXTRA_THREAD_CREATION;
@@ -3409,7 +3468,7 @@ HRESULT createDdiDevice(const dxvk::umd::AdapterIdentity& adapter, D3D10DDIARG_C
   });
   if (hr != S_OK) return FAILED(hr) ? hr : E_FAIL;
   if (!device->backend || !device->context) return E_FAIL;
-  if constexpr (std::is_same_v<Table, D3D11_1DDI_DEVICEFUNCS>) {
+  if constexpr (wddmDeviceTable<Table> || std::is_same_v<Table, D3D11_1DDI_DEVICEFUNCS>) {
     const auto hr1 = device->context.As(&device->context1);
     if (FAILED(hr1)) return hr1;
   }
@@ -3440,16 +3499,35 @@ HRESULT createDdiDevice(const dxvk::umd::AdapterIdentity& adapter, D3D10DDIARG_C
     if (device->memory.available()) functions->pfnPresent = present;
     if constexpr (!std::is_same_v<Functions, DXGI_DDI_BASE_FUNCTIONS>)
       functions->pfnResolveSharedResource = resolveSharedResource;
-    if constexpr (std::is_same_v<Functions, DXGI1_2_DDI_BASE_FUNCTIONS>) {
+    if constexpr (wddmDeviceTable<Table> || std::is_same_v<Functions, DXGI1_2_DDI_BASE_FUNCTIONS>) {
       functions->pfnBlt1 = blt<DXGI_DDI_ARG_BLT1>;
-      functions->pfnOfferResources = offerOrReclaim<DXGI_DDI_ARG_OFFERRESOURCES>;
       functions->pfnReclaimResources = offerOrReclaim<DXGI_DDI_ARG_RECLAIMRESOURCES>;
       functions->pfnGetMultiplaneOverlayCaps = overlayCaps;
-      functions->pfnCheckMultiplaneOverlaySupport = checkOverlay;
+      if constexpr (wddmDeviceTable<Table>) {
+        if constexpr (std::is_same_v<Functions, DXGI1_4_DDI_BASE_FUNCTIONS>) {
+          functions->pfnOfferResources = offerOrReclaim<DXGI_DDI_ARG_OFFERRESOURCES>;
+        } else {
+          functions->pfnOfferResources1 = offerOrReclaim<DXGI_DDI_ARG_OFFERRESOURCES1>;
+          functions->pfnReclaimResources1 = offerOrReclaim<DXGI_DDI_ARG_RECLAIMRESOURCES1>;
+        }
+        functions->pfnTrimResidencySet = trimResidencySet;
+        functions->pfnCheckPresentDurationSupport = checkPresentDuration;
+        if constexpr (std::is_same_v<Functions, DXGI1_6_1_DDI_BASE_FUNCTIONS>)
+          functions->pfnPresent1 = presentBatch<DXGI1_6_1_DDI_ARG_PRESENT>;
+        else functions->pfnPresent1 = presentBatch<DXGI_DDI_ARG_PRESENT1>;
+      } else {
+        functions->pfnOfferResources = offerOrReclaim<DXGI_DDI_ARG_OFFERRESOURCES>;
+        functions->pfnCheckMultiplaneOverlaySupport = checkOverlay;
+      }
     }
   };
-  if constexpr (std::is_same_v<Table, D3D11_1DDI_DEVICEFUNCS>) {
-    populateDxgi(native->DXGIBaseDDI.pDXGIDDIBaseFunctions3);
+  if constexpr (wddmDeviceTable<Table> || std::is_same_v<Table, D3D11_1DDI_DEVICEFUNCS>) {
+    if constexpr (!wddmDeviceTable<Table>) populateDxgi(native->DXGIBaseDDI.pDXGIDDIBaseFunctions3);
+    else if constexpr (std::is_same_v<Table, D3DWDDM2_0DDI_DEVICEFUNCS>)
+      populateDxgi(native->DXGIBaseDDI.pDXGIDDIBaseFunctions5);
+    else if constexpr (std::is_same_v<Table, D3DWDDM2_1DDI_DEVICEFUNCS>)
+      populateDxgi(native->DXGIBaseDDI.pDXGIDDIBaseFunctions6);
+    else populateDxgi(native->DXGIBaseDDI.pDXGIDDIBaseFunctions6_1);
     if (native->ppfnRetrieveSubObject) *native->ppfnRetrieveSubObject = nullptr;
   } else if (dxvk::umd::nativeDxgiUses1_1(native->Interface, native->Version))
     populateDxgi(native->DXGIBaseDDI.pDXGIDDIBaseFunctions2);
@@ -3470,6 +3548,14 @@ HRESULT dxvk::umd::createAdapterDevice(
   if (!args->pKTCallbacks || !args->hRTDevice.handle) return E_INVALIDARG;
   if (isD3D10Interface(args->Interface))
     return createDdiDevice(*identity, args, args->pDeviceFuncs, args->pUMCallbacks);
+  if (args->Interface >= D3DWDDM2_6_DDI_INTERFACE_VERSION)
+    return createDdiDevice(*identity, args, args->pWDDM2_6DeviceFuncs, args->p11UMCallbacks);
+  if (args->Interface >= D3DWDDM2_2_DDI_INTERFACE_VERSION)
+    return createDdiDevice(*identity, args, args->pWDDM2_2DeviceFuncs, args->p11UMCallbacks);
+  if (args->Interface == D3DWDDM2_1_DDI_INTERFACE_VERSION)
+    return createDdiDevice(*identity, args, args->pWDDM2_1DeviceFuncs, args->p11UMCallbacks);
+  if (args->Interface == D3DWDDM2_0_DDI_INTERFACE_VERSION)
+    return createDdiDevice(*identity, args, args->pWDDM2_0DeviceFuncs, args->p11UMCallbacks);
   if (args->Interface == D3D11_1_DDI_INTERFACE_VERSION)
     return createDdiDevice(*identity, args, args->p11_1DeviceFuncs, args->p11UMCallbacks);
   return createDdiDevice(*identity, args, args->p11DeviceFuncs, args->p11UMCallbacks);

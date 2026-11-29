@@ -634,20 +634,20 @@ namespace dxvk {
   }
 
 
-  void DxvkDevice::waitForFence(sync::Fence& fence, uint64_t value) {
+  void DxvkDevice::waitForFence(const sync::Signal& fence, uint64_t value) {
     if (fence.value() >= value)
       return;
 
     auto t0 = dxvk::high_resolution_clock::now();
 
-    if (m_disableExtraThreads)
-      m_submissionQueue.synchronizeUntil([&] { return fence.value() >= value; });
-    else
-      fence.wait(value);
+    m_submissionQueue.synchronizeUntil([&] {
+      return fence.value() >= value || getDeviceStatus() != VK_SUCCESS;
+    });
 
     auto t1 = dxvk::high_resolution_clock::now();
     auto us = std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0);
 
+    std::lock_guard<sync::Spinlock> lock(m_statLock);
     m_statCounters.addCtr(DxvkStatCounter::GpuSyncCount, 1);
     m_statCounters.addCtr(DxvkStatCounter::GpuSyncTicks, us.count());
   }

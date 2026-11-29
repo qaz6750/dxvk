@@ -38,8 +38,20 @@ public:
   void completeOpen(HANDLE resource) { surface->resource = resource; }
   D3DKMT_HANDLE handle() const { return surface ? surface->handle : 0; }
   bool primary() const { return surface && primaryAllocation(surface->layout); }
+  const qcdx_alloc* layout() const { return surface ? &surface->layout : nullptr; }
   SurfaceRect clip(SurfaceRect area) const {
-    return surface ? area.clipped(surface->layout.width, surface->layout.height) : SurfaceRect{};
+    if (!surface) return {};
+    const auto& layout = surface->layout;
+    area = area.clipped(layout.width, layout.height);
+    // Each NV12 chroma sample owns a 2x2 luma block. Keep ownership and
+    // staging copy boundaries on that grid, including partial refreshes.
+    if (layout.format == QCDX_FORMAT_NV12 && !area.empty()) {
+      area.left &= ~1u;
+      area.top &= ~1u;
+      area.right = (area.right + 1) & ~1u;
+      area.bottom = (area.bottom + 1) & ~1u;
+    }
+    return area;
   }
   bool canRotateWith(const RuntimeAllocation& other) const;
   void swapIdentity(RuntimeAllocation& other);
@@ -56,11 +68,11 @@ public:
   ~RuntimeMemory();
   using Live = std::function<bool()>;
   void initialize(HANDLE device, const D3DDDI_DEVICECALLBACKS& callbacks,
-                  const DXGI_DDI_BASE_CALLBACKS* dxgi, bool gpuPublish = false);
+                  const DXGI_DDI_BASE_CALLBACKS* dxgi, bool gpuPublish = false, bool syncTokens = false);
   bool available() const { return device && !closing && (dxgi ? dxgi->pfnPresentCb != nullptr : callbacks.pfnPresentCb != nullptr); }
   bool primaryAvailable() const { return available() && callbacks.pfnSetDisplayModeCb; }
   HRESULT allocate(RuntimeAllocation& out, HANDLE resource, UINT width, UINT height,
-                   DXGI_FORMAT format, bool primary = false);
+                   DXGI_FORMAT format, bool primary = false, bool capture = false);
   HRESULT adopt(RuntimeAllocation& out, D3DKMT_HANDLE allocation, const qcdx_alloc& layout);
   HRESULT upload(RuntimeAllocation& out, const void* data, UINT pitch, SurfaceRect area = SurfaceRect::full());
   HRESULT download(RuntimeAllocation& out, void* data, UINT pitch, SurfaceTransfer region, SharedReadGuard guard);
@@ -75,11 +87,14 @@ public:
                          D3DDDI_RESIDENCYSTATUS* status, const Live& live);
   HRESULT offer(const D3DDDICB_OFFERALLOCATIONS& request);
   HRESULT reclaim(const D3DDDICB_RECLAIMALLOCATIONS& request);
+  HRESULT offer(const D3DDDICB_OFFERALLOCATIONS2& request);
+  HRESULT reclaim(D3DDDICB_RECLAIMALLOCATIONS3& request);
+  HRESULT syncToken(HANDLE token, HANDLE acquiredEvent, const Live& live);
   HRESULT setPriority(D3DKMT_HANDLE allocation, UINT priority, const Live& live);
   HRESULT closeDeviceAllocations();
 private:
   friend class RuntimeAllocation;
-  HRESULT ensureContext(const Live& live);
+  HRESULT ensureContext(const Live& live, bool acquiring = false);
   template<typename GetPixels>
   HRESULT transfer(RuntimeAllocation& out, bool publish, SurfaceTransfer region, SharedReadGuard guard, GetPixels getPixels,
                    SharedReadGuard* published = nullptr);
@@ -87,13 +102,16 @@ private:
   HRESULT createPublishSource(VidmmSurface& binding, const D3D11_MAPPED_SUBRESOURCE& pixels);
   HRESULT dropPublishSource(VidmmSurface& binding);
   HRESULT release(const std::shared_ptr<VidmmSurface>& surface);
-  HANDLE device = nullptr, context = nullptr, copyEvent = nullptr;
+  HANDLE device = nullptr, context = nullptr, acquireContext = nullptr, copyEvent = nullptr;
   D3DDDICB_RENDER copyBuffers = {};
   bool gpuPublish = false, copying = false;
   D3DDDI_DEVICECALLBACKS callbacks = {};
   const DXGI_DDI_BASE_CALLBACKS* dxgi = nullptr;
   std::list<std::shared_ptr<VidmmSurface>> surfaces;
   D3DDDICB_CREATECONTEXT* pendingContext = nullptr;
+  D3DDDICB_CREATECONTEXT* pendingAcquire = nullptr;
+  D3DDDICB_CREATEPAGINGQUEUE paging = {};
+  bool creatingPagingQueue = false;
   bool closing = false, tracing = false;
 };
 }

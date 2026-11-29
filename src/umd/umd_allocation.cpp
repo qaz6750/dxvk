@@ -59,6 +59,7 @@ constexpr uint64_t maxSurfaceSize = 256ull << 20;
 DXGI_FORMAT allocationFormat(const qcdx_alloc& a) {
   bool srgb = a.flags & QCDX_ALLOC_F_SRGB;
   switch (a.format) {
+    case QCDX_FORMAT_NV12: return srgb ? DXGI_FORMAT_UNKNOWN : DXGI_FORMAT_NV12;
     case 21: return srgb ? DXGI_FORMAT_B8G8R8A8_UNORM_SRGB : DXGI_FORMAT_B8G8R8A8_UNORM;
     case 22: return srgb ? DXGI_FORMAT_B8G8R8X8_UNORM_SRGB : DXGI_FORMAT_B8G8R8X8_UNORM;
     case 28: return srgb ? DXGI_FORMAT_UNKNOWN : DXGI_FORMAT_A8_UNORM;
@@ -69,20 +70,26 @@ DXGI_FORMAT allocationFormat(const qcdx_alloc& a) {
   }
 }
 static UINT pixelBytes(const qcdx_alloc& a) {
-  if (a.format == 28) return 1;
+  if (a.format == 28 || a.format == QCDX_FORMAT_NV12) return 1;
   return a.format == 113 ? 8u : 4u;
 }
 static UINT rowBytes(const qcdx_alloc& a) { return a.width * pixelBytes(a); }
+static uint64_t surfaceBytes(const qcdx_alloc& a) {
+  const uint64_t rows = uint64_t(a.height) + (a.format == QCDX_FORMAT_NV12 ? a.height / 2 : 0);
+  return rows * a.pitch;
+}
 static bool unsupportedCopy(HRESULT hr) {
   return hr == E_NOTIMPL || hr == E_INVALIDARG || hr == DXGI_ERROR_UNSUPPORTED;
 }
 static bool validSurface(const qcdx_alloc& a) {
-  constexpr auto knownFlags = QCDX_ALLOC_F_DIRECT | QCDX_ALLOC_F_PRIMARY | QCDX_ALLOC_F_SRGB;
+  const unsigned knownFlags = a.format == QCDX_FORMAT_NV12 ? QCDX_ALLOC_F_CAPTURE
+    : QCDX_ALLOC_F_DIRECT | QCDX_ALLOC_F_PRIMARY | QCDX_ALLOC_F_SRGB;
   return a.magic == QCDX_ALLOC_MAGIC && !a.bo && !a.bo_offset && !(a.flags & ~knownFlags)
       && a.kind <= QCDX_ALLOC_GDI && a.width && a.height && a.width <= 16384 && a.height <= 16384
       && (!primaryAllocation(a) || !a.vidpn) && allocationFormat(a) != DXGI_FORMAT_UNKNOWN
       && (!primaryAllocation(a) || a.format != 28)
-      && a.pitch >= rowBytes(a) && !(a.pitch % 4) && uint64_t(a.pitch) * a.height <= a.size
+      && (a.format != QCDX_FORMAT_NV12 || (a.kind == QCDX_ALLOC_UMD && !((a.width | a.height) & 1)))
+      && a.pitch >= rowBytes(a) && !(a.pitch % 4) && surfaceBytes(a) <= a.size
       && a.size <= maxSurfaceSize;
 }
 
@@ -98,7 +105,8 @@ bool RuntimeAllocation::canRotateWith(const RuntimeAllocation& other) const {
   return surface->owner && surface->owner == other.surface->owner && surface->handle &&
       other.surface->handle && !surface->locked && !other.surface->locked &&
       !surface->pendingLock && !other.surface->pendingLock && !surface->publishing && !other.surface->publishing &&
-      a.width == b.width && a.height == b.height && a.format == b.format;
+      a.width == b.width && a.height == b.height && a.format == b.format &&
+      !((a.flags ^ b.flags) & QCDX_ALLOC_F_CAPTURE);
 }
 void RuntimeAllocation::swapIdentity(RuntimeAllocation& other) {
   if (!surface) return;
@@ -107,7 +115,7 @@ void RuntimeAllocation::swapIdentity(RuntimeAllocation& other) {
   // The runtime rotates its resource-to-allocation associations at return.
 }
 void RuntimeMemory::initialize(HANDLE rtDevice, const D3DDDI_DEVICECALLBACKS& cb,
-                               const DXGI_DDI_BASE_CALLBACKS* dxgiCallbacks, bool allowPublish) {
+                               const DXGI_DDI_BASE_CALLBACKS* dxgiCallbacks, bool allowPublish, bool syncTokens) {
   if (!tracing) {
     retainProvider();
     tracing = true;
@@ -129,6 +137,16 @@ void RuntimeMemory::initialize(HANDLE rtDevice, const D3DDDI_DEVICECALLBACKS& cb
   callbacks.pfnSetPriorityCb = cb.pfnSetPriorityCb;
   callbacks.pfnOfferAllocationsCb = cb.pfnOfferAllocationsCb;
   callbacks.pfnReclaimAllocationsCb = cb.pfnReclaimAllocationsCb;
+  if (syncTokens) {
+    callbacks.pfnOfferAllocations2Cb = cb.pfnOfferAllocations2Cb;
+    callbacks.pfnReclaimAllocations3Cb = cb.pfnReclaimAllocations3Cb;
+    callbacks.pfnCreatePagingQueueCb = cb.pfnCreatePagingQueueCb;
+    callbacks.pfnDestroyPagingQueueCb = cb.pfnDestroyPagingQueueCb;
+    callbacks.pfnWaitForSynchronizationObjectFromCpuCb = cb.pfnWaitForSynchronizationObjectFromCpuCb;
+    callbacks.pfnAcquireResourceCb = cb.pfnAcquireResourceCb;
+    callbacks.pfnReleaseResourceCb = cb.pfnReleaseResourceCb;
+    callbacks.pfnSignalSynchronizationObject2Cb = cb.pfnSignalSynchronizationObject2Cb;
+  }
   callbacks.pfnCreateContextCb = cb.pfnCreateContextCb;
   callbacks.pfnDestroyContextCb = cb.pfnDestroyContextCb;
 }
@@ -139,7 +157,7 @@ RuntimeMemory::~RuntimeMemory() {
 }
 
 HRESULT RuntimeMemory::allocate(RuntimeAllocation& out, HANDLE resource, UINT width, UINT height,
-                                DXGI_FORMAT format, bool primary) {
+                                DXGI_FORMAT format, bool primary, bool capture) {
   if (!available() || out.surface || !resource || !width || !height ||
       width > 16384 || height > 16384) return E_INVALIDARG;
   qcdx_alloc layout = {};
@@ -147,8 +165,13 @@ HRESULT RuntimeMemory::allocate(RuntimeAllocation& out, HANDLE resource, UINT wi
   layout.kind = QCDX_ALLOC_UMD;
   layout.width = width;
   layout.height = height;
-  layout.flags = primary ? QCDX_ALLOC_F_PRIMARY : 0;
+  if (capture && format != DXGI_FORMAT_NV12) return E_INVALIDARG;
+  layout.flags = capture ? QCDX_ALLOC_F_CAPTURE : (primary ? QCDX_ALLOC_F_PRIMARY : 0);
   switch (format) {
+    case DXGI_FORMAT_NV12:
+      if (primary || ((width | height) & 1)) return E_INVALIDARG;
+      layout.format = QCDX_FORMAT_NV12;
+      break;
     case DXGI_FORMAT_A8_UNORM:
       if (primary) return DXGI_ERROR_UNSUPPORTED;
       layout.format = 28;
@@ -164,8 +187,9 @@ HRESULT RuntimeMemory::allocate(RuntimeAllocation& out, HANDLE resource, UINT wi
     default: return DXGI_ERROR_UNSUPPORTED;
   }
   layout.pitch = (rowBytes(layout) + 3u) & ~3u;
-  if (uint64_t(layout.pitch) * height > maxSurfaceSize) return E_OUTOFMEMORY;
-  layout.size = layout.pitch * height;
+  const auto bytes = surfaceBytes(layout);
+  if (bytes > maxSurfaceSize) return E_OUTOFMEMORY;
+  layout.size = UINT(bytes);
   auto binding = std::make_shared<VidmmSurface>();
   surfaces.push_front(binding);
   binding->owner = this;
@@ -279,6 +303,14 @@ HRESULT RuntimeMemory::transfer(RuntimeAllocation& out, bool publish, SurfaceTra
         copySurfaceRect(map.pData, layout.pitch, pixels.pData, pixels.RowPitch, pixelBytes(layout), area);
       else
         copySurfaceRect(pixels.pData, pixels.RowPitch, map.pData, layout.pitch, pixelBytes(layout), area);
+      if (layout.format == QCDX_FORMAT_NV12) {
+        const SurfaceRect chroma{area.left, area.top / 2, area.right, area.bottom / 2};
+        auto sharedUv = static_cast<uint8_t*>(map.pData) + size_t(layout.pitch) * layout.height;
+        auto imageUv = static_cast<uint8_t*>(pixels.pData) + size_t(pixels.RowPitch) * layout.height;
+        if (publish) copySurfaceRect(sharedUv, layout.pitch, imageUv, pixels.RowPitch, 1, chroma);
+        else copySurfaceRect(imageUv, pixels.RowPitch, sharedUv, layout.pitch, 1, chroma);
+        if (trace.enabled) trace.bytes += uint64_t(chroma.right - chroma.left) * (chroma.bottom - chroma.top);
+      }
     });
   }
   trace.copied = trace.stamp();
@@ -474,22 +506,27 @@ HRESULT RuntimeMemory::setDisplayMode(RuntimeAllocation& out, const Live& live) 
   mode.hPrimaryAllocation = out.handle();
   return callbacks.pfnSetDisplayModeCb(device, &mode);
 }
-HRESULT RuntimeMemory::ensureContext(const Live& live) {
+HRESULT RuntimeMemory::ensureContext(const Live& live, bool acquiring) {
   if (!available() || !live()) return DXGI_ERROR_DEVICE_REMOVED;
-  if (!context) {
-    if (pendingContext) return DXGI_ERROR_WAS_STILL_DRAWING;
+  auto& selected = acquiring ? acquireContext : context;
+  auto& pending = acquiring ? pendingAcquire : pendingContext;
+  if (!selected) {
+    if (!callbacks.pfnCreateContextCb || !callbacks.pfnDestroyContextCb) return DXGI_ERROR_UNSUPPORTED;
+    if (pending) return DXGI_ERROR_WAS_STILL_DRAWING;
     D3DDDICB_CREATECONTEXT create = {};
     create.EngineAffinity = 1;
-    pendingContext = &create;
+    pending = &create;
     auto hr = callbacks.pfnCreateContextCb(device, &create);
-    pendingContext = nullptr;
+    pending = nullptr;
     if (!available()) return DXGI_ERROR_DEVICE_REMOVED;
     if (hr != S_OK || !create.hContext) return FAILED(hr) ? hr : E_FAIL;
-    context = create.hContext;
-    copyBuffers.pNewCommandBuffer = create.pCommandBuffer;
-    copyBuffers.NewCommandBufferSize = create.CommandBufferSize;
-    copyBuffers.pNewAllocationList = create.pAllocationList;
-    copyBuffers.NewAllocationListSize = create.AllocationListSize;
+    selected = create.hContext;
+    if (!acquiring) {
+      copyBuffers.pNewCommandBuffer = create.pCommandBuffer;
+      copyBuffers.NewCommandBufferSize = create.CommandBufferSize;
+      copyBuffers.pNewAllocationList = create.pAllocationList;
+      copyBuffers.NewAllocationListSize = create.AllocationListSize;
+    }
     if (!live()) return DXGI_ERROR_DEVICE_REMOVED;
   }
   return S_OK;
@@ -536,6 +573,62 @@ HRESULT RuntimeMemory::reclaim(const D3DDDICB_RECLAIMALLOCATIONS& request) {
   if (!available() || !callbacks.pfnReclaimAllocationsCb) return DXGI_ERROR_UNSUPPORTED;
   return callbacks.pfnReclaimAllocationsCb(device, &request);
 }
+HRESULT RuntimeMemory::offer(const D3DDDICB_OFFERALLOCATIONS2& request) {
+  if (!available() || !callbacks.pfnOfferAllocations2Cb) return DXGI_ERROR_UNSUPPORTED;
+  return callbacks.pfnOfferAllocations2Cb(device, &request);
+}
+HRESULT RuntimeMemory::reclaim(D3DDDICB_RECLAIMALLOCATIONS3& request) {
+  if (!available() || !callbacks.pfnReclaimAllocations3Cb || !callbacks.pfnCreatePagingQueueCb
+      || !callbacks.pfnDestroyPagingQueueCb || !callbacks.pfnWaitForSynchronizationObjectFromCpuCb)
+    return DXGI_ERROR_UNSUPPORTED;
+  if (creatingPagingQueue) return DXGI_ERROR_WAS_STILL_DRAWING;
+  if (!paging.hPagingQueue) {
+    creatingPagingQueue = true;
+    auto hr = callbacks.pfnCreatePagingQueueCb(device, &paging);
+    creatingPagingQueue = false;
+    if (closing) return DXGI_ERROR_DEVICE_REMOVED;
+    if (hr != S_OK || !paging.hPagingQueue || !paging.hSyncObject) {
+      if (paging.hPagingQueue) {
+        D3DDDI_DESTROYPAGINGQUEUE destroy = {paging.hPagingQueue};
+        paging = {};
+        callbacks.pfnDestroyPagingQueueCb(device, &destroy);
+      }
+      return FAILED(hr) ? hr : E_FAIL;
+    }
+  }
+  request.PagingQueue = paging.hPagingQueue;
+  HRESULT hr = callbacks.pfnReclaimAllocations3Cb(device, &request);
+  if (closing) return DXGI_ERROR_DEVICE_REMOVED;
+  if (hr != S_OK && hr != E_PENDING) return hr;
+  if (!request.PagingFenceValue) return hr == S_OK ? S_OK : E_FAIL;
+  D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMCPU wait = {};
+  const auto sync = paging.hSyncObject;
+  wait.ObjectCount = 1;
+  wait.ObjectHandleArray = &sync;
+  wait.FenceValueArray = &request.PagingFenceValue;
+  return callbacks.pfnWaitForSynchronizationObjectFromCpuCb(device, &wait);
+}
+
+HRESULT RuntimeMemory::syncToken(HANDLE token, HANDLE acquiredEvent, const Live& live) {
+  auto callback = acquiredEvent ? callbacks.pfnAcquireResourceCb : callbacks.pfnReleaseResourceCb;
+  if (!token || !callback || (acquiredEvent && !callbacks.pfnSignalSynchronizationObject2Cb)) return E_INVALIDARG;
+  // Queuing an acquire on the producer context could block a later publish
+  // and release behind its own wait. Use a separate context for acquires.
+  HRESULT hr = ensureContext(live, acquiredEvent != nullptr);
+  if (hr != S_OK) return hr;
+  const HANDLE queue = acquiredEvent ? acquireContext : context;
+  const D3DDDICB_SYNCTOKEN request = {token, 1, &queue};
+  hr = callback(device, &request);
+  if (!live()) return DXGI_ERROR_DEVICE_REMOVED;
+  if (hr != S_OK || !acquiredEvent) return hr;
+  /* Turnip renders into a private image. Its next import may read VidMM
+     from the CPU, so it also needs to observe GPU completion. Signal after acquire on that same context. */
+  D3DDDICB_SIGNALSYNCHRONIZATIONOBJECT2 signal = {};
+  signal.hContext = queue;
+  signal.Flags.EnqueueCpuEvent = TRUE;
+  signal.CpuEventHandle = acquiredEvent;
+  return callbacks.pfnSignalSynchronizationObject2Cb(device, &signal);
+}
 HRESULT RuntimeMemory::setPriority(D3DKMT_HANDLE handle, UINT priority, const Live& live) {
   if (!available() || !live()) return DXGI_ERROR_DEVICE_REMOVED;
   if (!callbacks.pfnSetPriorityCb) return DXGI_ERROR_UNSUPPORTED;
@@ -555,13 +648,23 @@ HRESULT RuntimeMemory::closeDeviceAllocations() {
   }
   if (auto request = std::exchange(pendingContext, nullptr))
     context = request->hContext;
-  if (context) {
-    D3DDDICB_DESTROYCONTEXT destroy = {};
-    destroy.hContext = std::exchange(context, nullptr);
-    auto hr = callbacks.pfnDestroyContextCb(device, &destroy);
-    if (FAILED(hr)) result = hr;
+  if (auto request = std::exchange(pendingAcquire, nullptr))
+    acquireContext = request->hContext;
+  for (auto queue : {std::exchange(context, nullptr), std::exchange(acquireContext, nullptr)}) {
+    if (queue) {
+      D3DDDICB_DESTROYCONTEXT destroy = {};
+      destroy.hContext = queue;
+      auto hr = callbacks.pfnDestroyContextCb(device, &destroy);
+      if (FAILED(hr)) result = hr;
+    }
   }
   if (copyEvent) CloseHandle(std::exchange(copyEvent, nullptr));
+  if (paging.hPagingQueue) {
+    D3DDDI_DESTROYPAGINGQUEUE destroy = {paging.hPagingQueue};
+    paging = {};
+    auto hr = callbacks.pfnDestroyPagingQueueCb(device, &destroy);
+    if (FAILED(hr)) result = hr;
+  }
   device = nullptr;
   return result;
 }

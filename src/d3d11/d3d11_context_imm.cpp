@@ -408,10 +408,12 @@ namespace dxvk {
     return S_OK;
   }
 
-  HRESULT D3D11ImmediateContext::FlushRuntimeSubmission() {
+  HRESULT D3D11ImmediateContext::FlushRuntimeSubmission(bool waitForCompletion) {
     D3D10DeviceLock lock = LockContext();
     m_parent->FlushInitCommands();
     ExecuteFlush(GpuFlushType::ExplicitFlush, nullptr, true);
+    if (waitForCompletion)
+      m_device->waitForFence(*m_submissionFence, m_submissionId);
     return m_parent->GetDeviceRemovedReason();
   }
 

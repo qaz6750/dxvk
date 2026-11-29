@@ -21,6 +21,7 @@ struct SharedSurface {
   RuntimeAllocation allocation;
   // CPU-visible transfer texture, created on first use.
   Microsoft::WRL::ComPtr<ID3D11Texture2D> staging;
+  bool stagingUsedSinceTrim = false;
   // When this cache last read the allocation and whether it owes it a write.
   // The rules live in umd_shared_policy.h, where they are tested without a
   // device; this struct only carries them alongside the D3D objects.
@@ -86,6 +87,7 @@ inline HRESULT transferSharedSurface(ID3D11Device* device, ID3D11DeviceContext* 
   }
   HRESULT hr = sharedStaging(device, surface);
   if (FAILED(hr)) return hr;
+  surface.stagingUsedSinceTrim = true;
   if (publish) {
     hr = copySharedSurface(device, context, surface.staging.Get(), surface.cache.Get(), region);
     if (FAILED(hr)) return hr;
@@ -133,7 +135,11 @@ inline HRESULT refreshSharedSurface(ID3D11Device* device, ID3D11DeviceContext* c
     RuntimeMemory& memory, SharedSurface& surface, uint64_t epoch, SurfaceRect needed = SurfaceRect::full()) {
   needed = surface.allocation.clip(needed);
   for (unsigned attempt = 0; attempt < 2; ++attempt) {
-    const auto region = sharedReadPlan(surface.state, epoch, needed);
+    // A capture producer can write a new frame while this client stays in
+    // the same D3D epoch. VidMM orders the import of that external backing.
+    const auto info = surface.allocation.layout();
+    const auto region = info && (info->flags & QCDX_ALLOC_F_CAPTURE)
+      ? SurfaceTransfer{needed, surface.state.damage} : sharedReadPlan(surface.state, epoch, needed);
     if (region.keep.contains(region.bounds)) return S_OK;
     SharedReadGuard guard{&surface.state, surface.state.writeSerial};
     const HRESULT hr = transferSharedSurface(device, context, memory, surface, false, region, guard);

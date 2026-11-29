@@ -190,7 +190,10 @@ and selects the Turnip physical device with the miniport's adapter LUID.
 D3D9 supports windowed blit presentation and shader model 2.0. D3D10
 and D3D11 negotiate feature level 10_0. Shared textures and display
 buffers use the qcdx VidMM allocation ABI. Transfers between a Vulkan
-image and a linear VidMM surface use synchronized staging.
+image and a linear VidMM surface use synchronized staging. The native D3D11
+DDI negotiates WDDM 2.0 through 2.7 with the matching miniport. It handles
+batched presents, resource sync tokens, residency trimming and the Y and UV
+planes of shared NV12 capture textures.
 
 The native DDI frontend, shader reconstruction, shared-surface handling
 and staging-busy query were ported from Kancy Joe (sunflower2333)'s
@@ -204,7 +207,7 @@ Enable `-Denable_qcdx_umd=true` in a Windows ARM64 D3D9 and D3D11 build
 with the
 WDK headers, and set the Meson cross-file property `qcdx_abi_include_dir`
 to `qcdxkm/kmd/driver/inc`. Build `src/umd/qcdx_dxvk.dll`. The matching
-miniport and Turnip manifest are in the qcdx WDDM 2.0 render package.
+miniport and Turnip manifest are in the qcdx WDDM 2.7 render package.
 
 For ARM64 applications, enable `-Dqcdx_app_dlls=true` with the D3D8,
 D3D9, D3D10, D3D11 and DXGI build options enabled. This produces

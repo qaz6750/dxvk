@@ -24,6 +24,6 @@ HRESULT getAttachmentFormatSupport(ID3D11Device* device, DXGI_FORMAT format,
 // The context and resource must belong to the embedded backend above.
 HRESULT isStagingResourceBusy(ID3D11DeviceContext* context,
                              ID3D11Resource* resource, BOOL* busy) noexcept;
-// Joins recording and kernel submission, without waiting for GPU completion.
-HRESULT flushRuntimeSubmission(ID3D11DeviceContext* context) noexcept;
+// A private producer must also retire on the GPU before releasing a sync token.
+HRESULT flushRuntimeSubmission(ID3D11DeviceContext* context, bool waitForCompletion = false) noexcept;
 }

@@ -22,8 +22,10 @@ inline constexpr DXGI_FORMAT bltLinearFormat(DXGI_FORMAT format) {
     default: return DXGI_FORMAT_UNKNOWN;
   }
 }
-inline constexpr DXGI_FORMAT presentStorageFormat(DXGI_FORMAT format) {
-  if (format == DXGI_FORMAT_R16G16B16A16_FLOAT || format == DXGI_FORMAT_R10G10B10A2_UNORM)
+inline constexpr DXGI_FORMAT presentStorageFormat(DXGI_FORMAT format, UINT samples) {
+  // Composition can present a single-sample alpha mask through its VidMM allocation.
+  if ((format == DXGI_FORMAT_A8_UNORM && samples == 1)
+      || format == DXGI_FORMAT_R16G16B16A16_FLOAT || format == DXGI_FORMAT_R10G10B10A2_UNORM)
     return format;
   return bltLinearFormat(format);
 }

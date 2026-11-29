@@ -774,8 +774,8 @@ bool sharedSurfaceShape(const D3D10DDIARG_CREATERESOURCE& args) {
       && args.MipLevels == 1 && args.ArraySize == 1
       && args.SampleDesc.Count == 1 && !args.SampleDesc.Quality
       && args.Usage == D3D10_DDI_USAGE_DEFAULT && !args.MapFlags
-      && (args.Format == DXGI_FORMAT_NV12 || args.Format == DXGI_FORMAT_A8_UNORM
-        || dxvk::umd::presentStorageFormat(args.Format) != DXGI_FORMAT_UNKNOWN);
+      && (args.Format == DXGI_FORMAT_NV12
+        || dxvk::umd::presentStorageFormat(args.Format, args.SampleDesc.Count) != DXGI_FORMAT_UNKNOWN);
 }
 
 // Give a freshly created resource its kernel allocation and shared surface.
@@ -858,7 +858,7 @@ HRESULT openResourceData(Device* device, const D3D10DDIARG_OPENRESOURCE* args,
     if (FAILED(hr)) return hr;
     resource->backend = surface->cache;
     resource->nativeBindFlags = desc.BindFlags;
-    if (dxvk::umd::presentStorageFormat(format) != DXGI_FORMAT_UNKNOWN) {
+    if (dxvk::umd::presentStorageFormat(format, 1) != DXGI_FORMAT_UNKNOWN) {
       resource->present = std::make_shared<PresentSurface>();
       resource->present->shared = surface;
     }
@@ -913,7 +913,7 @@ HRESULT createResourceData(Device* device,
       || !args->SampleDesc.Count
       || args->Usage != D3D10_DDI_USAGE_DEFAULT || args->MapFlags
       || !(args->BindFlags & D3D10_DDI_BIND_RENDER_TARGET)
-      || dxvk::umd::presentStorageFormat(args->Format) == DXGI_FORMAT_UNKNOWN
+      || dxvk::umd::presentStorageFormat(args->Format, args->SampleDesc.Count) == DXGI_FORMAT_UNKNOWN
       || (args->SampleDesc.Count > 1 && args->pInitialDataUP))) {
     return DXGI_ERROR_UNSUPPORTED;
   }
@@ -3073,7 +3073,7 @@ HRESULT publishPresentData(Device* device, DXGI_DDI_HRESOURCE storage, bool prim
     auto readback = surface->readback;
     if (!readback) {
       auto desc = sourceDesc;
-      desc.Format = dxvk::umd::presentStorageFormat(format);
+      desc.Format = dxvk::umd::presentStorageFormat(format, sourceDesc.SampleDesc.Count);
       desc.SampleDesc = {1, 0};
       desc.Usage = D3D11_USAGE_STAGING; desc.BindFlags = 0;
       desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ; desc.MiscFlags = 0;
@@ -3088,7 +3088,7 @@ HRESULT publishPresentData(Device* device, DXGI_DDI_HRESOURCE storage, bool prim
       // a GPU image, before copying its exact bytes to CPU-readable staging.
       if (dxvk::umd::presentX8Format(format)) return DXGI_DDI_ERR_UNSUPPORTED;
       auto desc = sourceDesc; desc.SampleDesc = {1, 0};
-      desc.Format = dxvk::umd::presentStorageFormat(format);
+      desc.Format = dxvk::umd::presentStorageFormat(format, sourceDesc.SampleDesc.Count);
       hr = backend->CreateTexture2D(&desc, nullptr, &resolved);
       if (!stillLive()) return DXGI_ERROR_DEVICE_REMOVED;
       if (hr != S_OK) return FAILED(hr) ? hr : E_FAIL;

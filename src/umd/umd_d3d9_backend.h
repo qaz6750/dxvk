@@ -5,6 +5,8 @@
 #include <memory>
 #include <vector>
 
+namespace dxvk { struct D3D9VideoColor; }
+
 namespace dxvk::umd {
 
 struct D3D9SurfaceDesc {
@@ -142,9 +144,12 @@ public:
   HRESULT clear(DWORD flags, D3DCOLOR color, float depth, DWORD stencil,
                  UINT count, const RECT* rects, bool computeRects);
   HRESULT colorFill(D3D9SurfaceResource& surface, const RECT& area, D3DCOLOR color);
+  HRESULT blitVideo(D3D9SurfaceResource& destination, const RECT& dstRect, const BYTE* source,
+                    UINT width, UINT height, UINT pitch, bool tenBit, const D3D9VideoColor& color,
+                    const RECT& srcRect, bool linear);
   HRESULT copySurface(D3D9SurfaceResource& destination, const RECT& destinationRect,
                       D3D9SurfaceResource& source, const RECT& sourceRect,
-                      const D3D9SurfaceUpload* upload = nullptr);
+                      const D3D9SurfaceUpload* upload = nullptr, bool linear = false);
   HRESULT lockSurface(D3D9SurfaceResource& surface, const RECT* area,
                       DWORD flags, D3DLOCKED_RECT& result);
   HRESULT unlockSurface(D3D9SurfaceResource& surface, bool upload = true);

@@ -1,12 +1,46 @@
 #include "d3d9_device.h"
 #include "d3d9_common_buffer.h"
+#include "d3d9_format_helpers.h"
 #include "d3d9_interface.h"
 #include "d3d9_shader.h"
 #include "d3d9_shader_code.h"
 #include "d3d9_surface.h"
 #include "d3d9_swapchain.h"
+#include "../dxvk/dxvk_util.h"
 
 namespace dxvk {
+
+  HRESULT D3D9DeviceEx::UploadNativeVideo(IDirect3DSurface9* destination, const BYTE* source,
+      UINT pitch, bool tenBit, const D3D9VideoColor& color) {
+    D3D9DeviceLock lock = LockDevice();
+    auto* surface = static_cast<D3D9Surface*>(destination);
+    if (!IsNativeRenderer() || !surface || surface->GetDevice() != this || !source)
+      return D3DERR_INVALIDCALL;
+    auto* texture = surface->GetCommonTexture();
+    const auto& desc = *texture->Desc();
+    if (desc.Format != D3D9Format::NV12 || desc.Pool != D3DPOOL_DEFAULT
+        || ((desc.Width | desc.Height) & 1) || surface->GetSubresource())
+      return D3DERR_INVALIDCALL;
+
+    const UINT sampleBytes = tenBit ? 2 : 1;
+    const UINT rowBytes = desc.Width * sampleBytes;
+    const UINT rows = desc.Height + desc.Height / 2;
+    const VkDeviceSize bytes = VkDeviceSize(rowBytes) * rows;
+    const VkDeviceSize texels = VkDeviceSize(desc.Width / 2) * rows;
+    if (pitch < rowBytes || texels > m_dxvkDevice->properties().core.properties.limits.maxTexelBufferElements)
+      return D3DERR_NOTAVAILABLE;
+
+    ThrottleAllocation();
+    auto staging = AllocStagingBuffer(bytes);
+    util::packImageData(staging.mapPtr, source, { desc.Width, rows, 1 }, sampleBytes, pitch, 0);
+    EmitCs([this, image = texture->GetImage(), data = std::move(staging.slice), tenBit, color]
+           (DxvkContext* ctx) {
+      const VkImageSubresourceLayers layers = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+      m_converter->ConvertVideo(ctx->beginExternalRendering(), image, layers, data, tenBit, color);
+    });
+    texture->SetNeedsReadback(0, true);
+    return D3D_OK;
+  }
 
   HRESULT D3D9DeviceEx::ClearNative(DWORD count, const D3DRECT* rects, DWORD flags,
       D3DCOLOR color, float depth, DWORD stencil, bool computeRects) {

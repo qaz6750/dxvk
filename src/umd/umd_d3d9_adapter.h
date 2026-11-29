@@ -17,5 +17,10 @@ inline constexpr size_t d3d9DeviceFunctionBytes =
   offsetof(D3DDDI_DEVICEFUNCS, pfnRename) + sizeof(PFND3DDDI_RENAME);
 static_assert(d3d9DeviceFunctionBytes == 99 * sizeof(void*));
 
-HRESULT createAdapterDevice9(const LUID& luid, D3DDDIARG_CREATEDEVICE* args);
+struct Adapter9 {
+  LUID luid;
+  HANDLE runtime;
+  UINT videoProfiles;
+};
+HRESULT createAdapterDevice9(const Adapter9& adapter, D3DDDIARG_CREATEDEVICE* args);
 }

@@ -2,6 +2,7 @@
 
 #include "d3d9_include.h"
 #include "d3d9_format.h"
+#include "d3d9_video_color.h"
 #include "../dxvk/dxvk_device.h"
 #include "../dxvk/dxvk_context.h"
 
@@ -16,6 +17,11 @@ namespace dxvk {
     ~D3D9FormatHelper();
 
     void Flush();
+
+    void ConvertVideo(
+      const Rc<DxvkCommandList>& ctx, const Rc<DxvkImage>& dstImage,
+            VkImageSubresourceLayers dstSubresource, const DxvkBufferSlice& srcSlice,
+            bool tenBit, const D3D9VideoColor& color);
 
     void ConvertFormat(
       const Rc<DxvkCommandList>&          ctx,
@@ -33,7 +39,8 @@ namespace dxvk {
             VkImageSubresourceLayers      dstSubresource,
       const DxvkBufferSlice&              srcSlice,
             VkFormat                      bufferFormat,
-            VkExtent2D                    macroPixelRun);
+            VkExtent2D                    macroPixelRun,
+      const D3D9VideoColor*               color = nullptr);
 
     enum BindingIds : uint32_t {
       Image  = 0,

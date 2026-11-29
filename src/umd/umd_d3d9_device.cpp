@@ -1,6 +1,8 @@
 // Adapted from sunflower2333's native DXVK D3D9 driver (Kancy Joe).
 #include "umd_d3d9_adapter.h"
 #include "umd_d3d9_backend.h"
+#include "umd_d3d9_video.h"
+#include "umd_d3d9_video_blt.h"
 #include "umd_allocation.h"
 #include "umd_process_storage.h"
 #include "../d3d9/d3d9_shader_code.h"
@@ -39,6 +41,14 @@ struct Surface {
   std::unique_ptr<dxvk::umd::D3D9SurfaceResource> backend;
   bool locked = false, notifyOnly = false;
 };
+struct DxvaSurface {
+  UINT width, height, pitch, bytes;
+  DXVADDI_EXTENDEDFORMAT color{};
+  std::vector<BYTE> storage;
+  BYTE* system = nullptr;
+  bool locked = false, notifyOnly = false;
+  BYTE* data() { return system ? system : storage.data(); }
+};
 struct Resource {
   HANDLE runtime = nullptr;
   dxvk::umd::D3D9BufferDesc bufferDesc;
@@ -50,6 +60,20 @@ struct Resource {
   // Member order releases mip surfaces before their owning texture.
   std::unique_ptr<dxvk::umd::D3D9TextureResource> texture;
   std::vector<Surface> surfaces;
+  D3DDDIFORMAT videoFormat = D3DDDIFMT_UNKNOWN;
+  bool decodeTarget = false, videoLockable = false;
+  std::vector<DxvaSurface> videoSurfaces;
+};
+struct DxvaDecoder {
+  dxvk::umd::VideoContext context;
+  dxvk::umd::VideoFrame frame;
+  dxvk::umd::VideoReports reports;
+  const DxvkVideoProfile* profile = nullptr;
+  qcdx_video_desc desc{};
+  DXVADDI_EXTENDEDFORMAT color{};
+  HANDLE target = nullptr;
+  UINT subresource = 0;
+  bool active = false;
 };
 struct Declaration {
   std::unique_ptr<dxvk::umd::D3D9VertexDeclaration> backend;
@@ -71,6 +95,8 @@ struct Device {
   Device() { streamFrequencies.fill(1); }
   dxvk::umd::RuntimeMemory memory;
   std::unique_ptr<dxvk::umd::D3D9Backend> backend;
+  dxvk::umd::VideoRuntime video;
+  std::unordered_map<HANDLE, std::unique_ptr<DxvaDecoder>> decoders;
   HANDLE runtime = nullptr;
   bool busy = false, closing = false;
   std::atomic<bool> removed{false};
@@ -101,6 +127,12 @@ struct Device {
     closing = true;
     HRESULT hr = S_OK;
     try {
+      for (auto& entry : decoders) {
+        const HRESULT status = entry.second->context.close();
+        if (FAILED(status)) hr = status;
+      }
+      decoders.clear();
+      video.device = nullptr;
       try { if (backend) {
         for (auto& entry : resources) {
           if (entry.second->bufferLocked) backend->unlockBuffer(*entry.second->buffer);
@@ -211,9 +243,14 @@ bool validArea(const RECT& area, const dxvk::umd::D3D9SurfaceDesc& desc) {
     && UINT(area.right) <= desc.width && UINT(area.bottom) <= desc.height;
 }
 
+#include "umd_d3d9_video_ddi.inl"
+
 HRESULT APIENTRY createResource(HANDLE handle, D3DDDIARG_CREATERESOURCE* args) {
   if (!args || !args->hResource || !args->pSurfList || !args->SurfCount) return E_INVALIDARG;
   const auto input = *args;
+  if (input.Flags.DecodeRenderTarget || input.Flags.DecodeCompressedBuffer ||
+      std::find(std::begin(dxvk::umd::dxva9Formats), std::end(dxvk::umd::dxva9Formats), input.Format) != std::end(dxvk::umd::dxva9Formats))
+    return operation(handle, [&](Device& device) { return createVideoResource9(device, input, args); });
   const bool buffer = input.Flags.VertexBuffer || input.Flags.IndexBuffer;
   if (input.Flags.Value & ~(buffer ? UINT(0x21800cc) : UINT(0x11087))) return E_INVALIDARG;
   if (buffer && (bool(input.Flags.VertexBuffer) == bool(input.Flags.IndexBuffer) || input.SurfCount != 1))
@@ -402,6 +439,14 @@ HRESULT APIENTRY destroyResource(HANDLE handle, HANDLE token) {
   return operation(handle, [&](Device& device) {
     const auto entry = device.resources.find(token);
     if (entry == device.resources.end()) return E_INVALIDARG;
+    if (!entry->second->videoSurfaces.empty()) {
+      for (const auto& item : entry->second->videoSurfaces)
+        if (item.locked) return E_INVALIDARG;
+      if (entry->second->decodeTarget && activeDecodeTarget9(device, token)) return D3DERR_WASSTILLDRAWING;
+      device.runtimeResources.erase(entry->second->runtime);
+      device.resources.erase(entry);
+      return S_OK;
+    }
     if (entry->second->bufferLocked) return E_INVALIDARG;
     for (const auto& item : entry->second->surfaces)
       if (item.locked) return E_INVALIDARG;
@@ -526,8 +571,23 @@ HRESULT APIENTRY colorFill(HANDLE handle, const D3DDDIARG_COLORFILL* args) {
 HRESULT APIENTRY blt(HANDLE handle, const D3DDDIARG_BLT* args) {
   if (!args) return E_INVALIDARG;
   const auto input = *args;
-  if (input.Flags.Value & ~UINT(1)) return E_INVALIDARG;
+  if (input.Flags.Value > 2) return E_INVALIDARG;
   return operation(handle, [&](Device& device) {
+    const auto source = device.resources.find(input.hSrcResource), target = device.resources.find(input.hDstResource);
+    if (source == device.resources.end() || target == device.resources.end()) return E_INVALIDARG;
+    if (!source->second->videoSurfaces.empty()) {
+      if ((source->second->decodeTarget && activeDecodeTarget9(device, input.hSrcResource, input.SrcSubResourceIndex)) ||
+          (target->second->decodeTarget && activeDecodeTarget9(device, input.hDstResource, input.DstSubResourceIndex)))
+        return D3DERR_WASSTILLDRAWING;
+      if (!target->second->videoSurfaces.empty()) return copyVideoRegion9(input, *source->second, *target->second);
+      auto dst = surface(device, input.hDstResource, input.DstSubResourceIndex);
+      if (!dst || dst->locked || input.SrcSubResourceIndex >= source->second->videoSurfaces.size()) return E_INVALIDARG;
+      auto& src = source->second->videoSurfaces[input.SrcSubResourceIndex];
+      if (src.locked) return E_INVALIDARG;
+      return dxvk::umd::blitDxva9ToRgb(*device.backend, *dst->backend, dst->desc, input.DstRect,
+          src.data(), src.bytes, src.width, src.height, src.pitch, source->second->videoFormat,
+          src.color, input.SrcRect, input.Flags.Linear != 0);
+    }
     auto src = surface(device, input.hSrcResource, input.SrcSubResourceIndex);
     auto dst = surface(device, input.hDstResource, input.DstSubResourceIndex);
     if (!src || !dst || src->locked || dst->locked || src->desc.depthStencil || dst->desc.depthStencil
@@ -540,7 +600,7 @@ HRESULT APIENTRY blt(HANDLE handle, const D3DDDIARG_BLT* args) {
         && (input.SrcRect.right - input.SrcRect.left != input.DstRect.right - input.DstRect.left
           || input.SrcRect.bottom - input.SrcRect.top != input.DstRect.bottom - input.DstRect.top))
       return E_INVALIDARG;
-    return device.backend->copySurface(*dst->backend, input.DstRect, *src->backend, input.SrcRect);
+    return device.backend->copySurface(*dst->backend, input.DstRect, *src->backend, input.SrcRect, nullptr, input.Flags.Linear != 0);
   });
 }
 
@@ -576,6 +636,11 @@ HRESULT APIENTRY lockResource(HANDLE handle, D3DDDIARG_LOCK* args) {
   if (input.Flags.ReadOnly && input.Flags.WriteOnly) return E_INVALIDARG;
   return operation(handle, [&](Device& device) {
     const auto resource = device.resources.find(input.hResource);
+    if (resource != device.resources.end() && !resource->second->videoSurfaces.empty()) {
+      if (resource->second->decodeTarget && activeDecodeTarget9(device, input.hResource, input.SubResourceIndex))
+        return D3DERR_WASSTILLDRAWING;
+      return lockVideoResource9(*resource->second, input, args);
+    }
     if (resource != device.resources.end() && resource->second->buffer) {
       auto& item = *resource->second;
       if (input.SubResourceIndex || input.Flags.Value & ~UINT(0x39f) || item.bufferLocked
@@ -652,6 +717,13 @@ HRESULT APIENTRY unlockResource(HANDLE handle, const D3DDDIARG_UNLOCK* args) {
     return S_OK;
   }, [&](Device& device) {
     const auto resource = device.resources.find(input.hResource);
+    if (resource != device.resources.end() && !resource->second->videoSurfaces.empty()) {
+      if (input.SubResourceIndex >= resource->second->videoSurfaces.size()) return E_INVALIDARG;
+      auto& plane = resource->second->videoSurfaces[input.SubResourceIndex];
+      if (!plane.locked || bool(input.Flags.NotifyOnly) != plane.notifyOnly) return E_INVALIDARG;
+      plane.locked = false;
+      return S_OK;
+    }
     if (resource != device.resources.end() && resource->second->buffer) {
       auto& item = *resource->second;
       if (input.SubResourceIndex || !item.bufferLocked
@@ -1598,7 +1670,7 @@ HRESULT APIENTRY destroyDevice(HANDLE handle) {
 }
 }
 
-HRESULT dxvk::umd::createAdapterDevice9(const LUID& luid,
+HRESULT dxvk::umd::createAdapterDevice9(const Adapter9& adapter,
                                       D3DDDIARG_CREATEDEVICE* args) {
   if (!args || !args->hDevice || !args->pCallbacks || !args->pDeviceFuncs)
     return E_INVALIDARG;
@@ -1613,6 +1685,9 @@ HRESULT dxvk::umd::createAdapterDevice9(const LUID& luid,
     return D3DERR_NOTAVAILABLE;
   auto owner = std::make_shared<Device>();
   owner->runtime = input.hDevice;
+  if (cb.pfnEscapeCb && cb.pfnRenderCb)
+    owner->video = {adapter.runtime, input.hDevice, cb.pfnEscapeCb, cb.pfnCreateContextCb,
+      cb.pfnDestroyContextCb, cb.pfnRenderCb, adapter.videoProfiles};
   {
     std::lock_guard<std::mutex> lock(devicesMutex);
     if (!runtimeDevices.emplace(owner->runtime, owner).second) return E_INVALIDARG;
@@ -1623,7 +1698,7 @@ HRESULT dxvk::umd::createAdapterDevice9(const LUID& luid,
     ~Guard() { if (!published) { owner->close(); releaseRuntime(owner); } }
   } guard{owner};
   owner->memory.initialize(owner->runtime, cb, nullptr);
-  const HRESULT hr = result(D3D9Backend::create(luid, owner->backend));
+  const HRESULT hr = result(D3D9Backend::create(adapter.luid, owner->backend));
   if (FAILED(hr)) return hr;
   if (!owner->backend) return E_FAIL;
   D3DDDI_DEVICEFUNCS table = {};
@@ -1631,6 +1706,13 @@ HRESULT dxvk::umd::createAdapterDevice9(const LUID& luid,
   table.pfnDestroyDevice = destroyDevice;
   table.pfnPresent = present;
   table.pfnCreateResource = createResource;
+  table.pfnCreateDecodeDevice = createDecoder9;
+  table.pfnDestroyDecodeDevice = destroyDecoder9;
+  table.pfnSetDecodeRenderTarget = setDecodeTarget9;
+  table.pfnDecodeBeginFrame = beginDecoder9;
+  table.pfnDecodeExecute = submitDecoder9;
+  table.pfnDecodeEndFrame = endDecoder9;
+  table.pfnDecodeExtensionExecute = decoderExtension9;
   table.pfnDestroyResource = destroyResource;
   table.pfnSetRenderTarget = setRenderTarget;
   table.pfnSetDepthStencil = setDepthStencil;

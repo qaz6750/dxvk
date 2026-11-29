@@ -14,15 +14,12 @@ struct VideoDecoder {
   const DxvkVideoProfile* profile = nullptr;
   ComPtr<ID3D11Texture2D> output;
   UINT outputSlice = 0;
-  UINT sliceBase = 0;
-  dxvk::umd::VideoFrameBuffers buffers;
+  dxvk::umd::VideoFrame frame;
   ComPtr<ID3D11Buffer> staging;
   bool active = false;
   bool busy = false;
   bool retired = false;
-  std::array<DxvkVideoReport, 128> reports{};
-  UINT reportHead = 0;
-  UINT reportCount = 0;
+  dxvk::umd::VideoReports reports;
 };
 
 dxvk::umd::PrivateChildren<DecoderView, dxvk::umd::RuntimeService> decoderViews;
@@ -35,15 +32,6 @@ constexpr D3D11_1DDI_VIDEO_DECODER_BUFFER_TYPE decodeBufferTypes[] = {
   D3D11_1DDI_VIDEO_DECODER_BUFFER_BITSTREAM,
 };
 
-UINT decodeBufferLimit(const DxvkVideoProfile& p, size_t slot) {
-  switch (slot) {
-    case 0: return p.pictureBytes;
-    case 1: return p.matrixBytes;
-    case 2: return QCDX_VIDEO_MAX_SLICES;
-    case 3: return QCDX_VIDEO_MAX_BITSTREAM;
-    default: return 0;
-  }
-}
 UINT formatProfiles(DXGI_FORMAT format) {
   UINT mask = 0;
   for (const auto& p : dxvkVideoProfiles) if (p.format == format) mask |= p.mask;
@@ -114,10 +102,7 @@ void APIENTRY decodeBufferInfo(D3D10DDI_HDEVICE h, const D3D11_1DDI_VIDEO_DECODE
   const auto p = decodeDesc(get(h), desc);
   if (!info || !p || index >= (p->matrixBytes ? 4u : 3u)) { get(h)->error(E_INVALIDARG); return; }
   const UINT slot = index + (!p->matrixBytes && index ? 1 : 0);
-  const UINT macroblocks = ((desc->SampleWidth + 15) / 16) * ((desc->SampleHeight + 15) / 16);
-  UINT bytes = decodeBufferLimit(*p, slot);
-  if (slot == 2) bytes = std::min<UINT>(bytes / p->sliceBytes, macroblocks) * p->sliceBytes;
-  if (slot == 3) bytes = std::min<UINT>(bytes, std::max<UINT>(65536, macroblocks * (p->format == DXGI_FORMAT_P010 ? 768 : 384) + 4096));
+  const UINT bytes = dxvk::umd::videoBufferAllocationSize(*p, slot, desc->SampleWidth, desc->SampleHeight);
   *info = {decodeBufferTypes[slot], bytes, D3D10_DDI_USAGE_DYNAMIC};
 }
 
@@ -205,8 +190,7 @@ HRESULT APIENTRY beginDecode(D3D10DDI_HDEVICE h, D3D11_1DDI_HDECODE key, const D
   if (decoder->active || decoder->busy) return DXGI_ERROR_WAS_STILL_DRAWING;
   if (view->desc.Width < decoder->desc.width || view->desc.Height < decoder->desc.height
       || view->profile != decoder->desc.profile || view->desc.Format != decoder->desc.format) return E_INVALIDARG;
-  for (auto& buffer : decoder->buffers) buffer.clear();
-  decoder->sliceBase = 0;
+  decoder->frame.clear();
   decoder->output = view->backend;
   decoder->outputSlice = view->slice;
   decoder->active = true;
@@ -280,60 +264,29 @@ HRESULT APIENTRY submitDecode(D3D10DDI_HDEVICE h, D3D11_1DDI_HDECODE key, UINT c
     const auto entry = std::find(std::begin(decodeBufferTypes), std::end(decodeBufferTypes), b.BufferType);
     if (entry == std::end(decodeBufferTypes)) return E_INVALIDARG;
     size_t slot = entry - std::begin(decodeBufferTypes);
-    if (!parts[slot].empty() || !b.DataSize || b.DataSize > decodeBufferLimit(*decoder->profile, slot) - decoder->buffers[slot].size())
-      return E_INVALIDARG;
-    if (slot <= 1 && (b.DataSize != decodeBufferLimit(*decoder->profile, slot) || !decoder->buffers[slot].empty())) return E_INVALIDARG;
-    if (slot == 2 && b.DataSize % decoder->profile->sliceBytes) return E_INVALIDARG;
+    if (!parts[slot].empty() || !decoder->frame.accepts(*decoder->profile, slot, b.DataSize)) return E_INVALIDARG;
     HRESULT hr = captureDecoderBuffer(device, *decoder, b.hResource, b.BufferType, b.DataOffset, b.DataSize, parts[slot]);
     if (device->retired || decoder->retired) return DXGI_ERROR_DEVICE_REMOVED;
     if (hr != S_OK) return hr;
   }
-  // A short-slice location is relative to the corresponding bitstream
-  // buffer, including when a frame is delivered in multiple batches.
-  const UINT base = parts[3].empty() ? decoder->sliceBase : UINT(decoder->buffers[3].size());
-  if (!parts[2].empty()) {
-    const UINT end = parts[3].empty() ? UINT(QCDX_VIDEO_MAX_BITSTREAM) : base + UINT(parts[3].size());
-    HRESULT hr = dxvkVideoSlices(decoder->profile, parts[2].data(), UINT(parts[2].size()), base, end);
-    if (hr != S_OK) return hr;
-  }
-  // Reserve everything first, so an allocation failure can't append half a batch.
-  for (size_t i = 0; i < parts.size(); ++i) decoder->buffers[i].reserve(decoder->buffers[i].size() + parts[i].size());
-  for (size_t i = 0; i < parts.size(); ++i)
-    decoder->buffers[i].insert(decoder->buffers[i].end(), parts[i].begin(), parts[i].end());
-  decoder->sliceBase = base;
-  return S_OK;
+  return decoder->frame.append(*decoder->profile, parts);
 }
 
 HRESULT finishDecode(Device* device, VideoDecoder& decoder) {
-  auto& part = decoder.buffers;
-  if (part[0].size() != decoder.profile->pictureBytes
-      || (!part[1].empty() && part[1].size() != decoder.profile->matrixBytes)
-      || part[2].empty() || part[3].empty()) return E_INVALIDARG;
-  DxvkVideoReport report{};
-  HRESULT hr = dxvkVideoPicture(decoder.profile, part[0].data(), UINT(part[0].size()), &report);
-  if (hr != S_OK) return hr;
-  hr = dxvkVideoSlices(decoder.profile, part[2].data(), UINT(part[2].size()), 0, UINT(part[3].size()));
-  if (hr != S_OK) return hr;
   const auto target = decoder.output;
   const auto ctx = device->context;
   const UINT width = decoder.desc.width, height = decoder.desc.height;
   const UINT pitch = width * dxvk::umd::planar420SampleBytes(decoder.profile->format);
-  std::vector<BYTE> pixels(size_t(pitch) * height * 3 / 2);
-  hr = decoder.context.decode(report.index, part, pixels);
+  DxvkVideoReport report{};
+  HRESULT hr = decoder.frame.decode(decoder.context, *decoder.profile, decoder.desc, report);
   if (hr != S_OK || decoder.retired || device->retired) return FAILED(hr) ? hr : DXGI_ERROR_DEVICE_REMOVED;
+  const auto& pixels = decoder.frame.pixels;
   if (!pixels.empty()) {
     const D3D11_BOX region{0, 0, 0, width, height, 1};
     ctx->UpdateSubresource(target.Get(), decoder.outputSlice, &region, pixels.data(), pitch, UINT(pixels.size()));
     hr = device->backend->GetDeviceRemovedReason();
   }
-  if (hr == S_OK && report.feedback) {
-    const UINT count = UINT(decoder.reports.size());
-    if (decoder.reportCount == count) {
-      decoder.reportHead = (decoder.reportHead + 1) % count;
-      --decoder.reportCount;
-    }
-    decoder.reports[(decoder.reportHead + decoder.reportCount++) % count] = report;
-  }
+  if (hr == S_OK) decoder.reports.push(report);
   return hr;
 }
 void APIENTRY endDecode(D3D10DDI_HDEVICE h, D3D11_1DDI_HDECODE key) {
@@ -357,16 +310,7 @@ HRESULT APIENTRY decodeExtension(D3D10DDI_HDEVICE h, D3D11_1DDI_HDECODE key,
   if (!decoder->profile->statusBytes || args->Function != 7) return DXGI_ERROR_UNSUPPORTED; // DXVA_STATUS_REPORTING_FUNCTION
   if (args->ResourceCount || args->PrivateInputDataSize || !args->pPrivateOutputData
       || args->PrivateOutputDataSize < decoder->profile->statusBytes) return E_INVALIDARG;
-  auto output = static_cast<BYTE*>(args->pPrivateOutputData);
-  std::memset(output, 0, args->PrivateOutputDataSize);
-  const UINT entries = std::min(decoder->reportCount, args->PrivateOutputDataSize / decoder->profile->statusBytes);
-  for (UINT i = 0; i < entries; ++i) {
-    const auto& report = decoder->reports[decoder->reportHead];
-    dxvkVideoStatus(decoder->profile, output + i * decoder->profile->statusBytes, &report);
-    decoder->reportHead = (decoder->reportHead + 1) % UINT(decoder->reports.size());
-  }
-  decoder->reportCount -= entries;
-  return S_OK;
+  return decoder->reports.read(*decoder->profile, args->pPrivateOutputData, args->PrivateOutputDataSize);
 }
 void APIENTRY queryDecodeCaps(D3D10DDI_HDEVICE h, D3DWDDM2_0DDI_VIDEO_CAPABILITY_QUERY type, UINT size, void* data) {
   auto device = get(h);

@@ -18,7 +18,7 @@ struct VideoRuntime {
   UINT profiles = 0;
 };
 
-// Each D3D11 decoder owns a physical dxgkrnl context on the video node.
+// Each decoder owns a physical dxgkrnl context on the video node.
 // Its private DMA command contains only a session ID and a staged frame ticket.
 class VideoContext {
 public:

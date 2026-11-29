@@ -33,8 +33,7 @@
 #include "umd_d3d11_desc.h"
 #include "umd_input_format.h"
 #include "umd_private_children.h"
-#include "umd_video_context.h"
-#include "umd_video_formats.h"
+#include "umd_video_frame.h"
 
 #include <wrl/client.h>
 #include <d3d11_1.h>

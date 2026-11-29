@@ -1,6 +1,7 @@
 // Adapted from sunflower2333's native DXVK D3D9 driver (Kancy Joe).
 #include "umd_d3d9_adapter.h"
 #include "umd_luid.h"
+#include "umd_d3d9_video.h"
 #include "../d3d9/d3d9_caps.h"
 #include <cstring>
 #include <mutex>
@@ -8,19 +9,19 @@
 
 namespace {
 std::mutex adaptersMutex;
-std::unordered_map<HANDLE, LUID> adapters;
+std::unordered_map<HANDLE, dxvk::umd::Adapter9> adapters;
 uintptr_t nextAdapter = 1;
 
 // This is the subset implemented by the native DDI, rather than the larger
 // private DXVK renderer's caps. OpenAdapter exposes only this legacy profile.
 // In particular: one RT, static/dynamic 2D mip chains, no cube/volume/MSAA/instancing,
-// no filtered stretch, autogen, shared resources or gamma. Plain BGRA
-// surfaces support ColorFill and unfiltered GPU-to-GPU StretchRect.
+// no autogen, shared resources or gamma. Plain BGRA surfaces support
+// ColorFill and filtered GPU-to-GPU StretchRect.
 constexpr FORMATOP formats[] = {
   {D3DDDIFMT_X8R8G8B8, FORMATOP_TEXTURE | FORMATOP_OFFSCREEN_RENDERTARGET
-    | FORMATOP_OFFSCREENPLAIN | FORMATOP_DISPLAYMODE | FORMATOP_3DACCELERATION, 0, 0, 0},
+    | FORMATOP_OFFSCREENPLAIN | FORMATOP_DISPLAYMODE | FORMATOP_3DACCELERATION | FORMATOP_MEMBEROFGROUP_ARGB, 0, 0, 0},
   {D3DDDIFMT_A8R8G8B8, FORMATOP_TEXTURE | FORMATOP_OFFSCREEN_RENDERTARGET
-    | FORMATOP_OFFSCREENPLAIN, 0, 0, 0},
+    | FORMATOP_OFFSCREENPLAIN | FORMATOP_MEMBEROFGROUP_ARGB, 0, 0, 0},
   {D3DDDIFMT_D16, FORMATOP_ZSTENCIL_WITH_ARBITRARY_COLOR_DEPTH, 0, 0, 0},
   {D3DDDIFMT_D24S8, FORMATOP_ZSTENCIL_WITH_ARBITRARY_COLOR_DEPTH, 0, 0, 0},
 };
@@ -35,6 +36,8 @@ D3DCAPS9 nativeCaps() {
   caps.DeviceType = D3DDEVTYPE_HAL;
   caps.Caps2 = D3DCAPS2_DYNAMICTEXTURES;
   caps.Caps3 = D3DCAPS3_COPY_TO_VIDMEM | D3DCAPS3_COPY_TO_SYSTEMMEM;
+  caps.StretchRectFilterCaps = D3DPTFILTERCAPS_MINFPOINT | D3DPTFILTERCAPS_MINFLINEAR
+    | D3DPTFILTERCAPS_MAGFPOINT | D3DPTFILTERCAPS_MAGFLINEAR;
   caps.PresentationIntervals = D3DPRESENT_INTERVAL_IMMEDIATE | D3DPRESENT_INTERVAL_ONE;
   caps.DevCaps = D3DDEVCAPS_TLVERTEXSYSTEMMEMORY | D3DDEVCAPS_TLVERTEXVIDEOMEMORY
     | D3DDEVCAPS_TEXTUREVIDEOMEMORY | D3DDEVCAPS_DRAWPRIMTLVERTEX
@@ -101,32 +104,44 @@ D3DCAPS9 nativeCaps() {
 
 HRESULT APIENTRY getCaps(HANDLE handle, const D3DDDIARG_GETCAPS* args) {
   std::lock_guard lock(adaptersMutex);
-  if (!adapters.count(handle) || !args) return E_INVALIDARG;
+  const auto adapter = adapters.find(handle);
+  if (adapter == adapters.end() || !args) return E_INVALIDARG;
   const auto input = *args;
+  const UINT profiles = adapter->second.videoProfiles;
+  if (input.Type >= D3DDDICAPS_GETDECODEGUIDCOUNT && input.Type <= D3DDDICAPS_GETDECODECONFIGURATIONS)
+    return dxvk::umd::dxva9Caps(profiles, input);
   if (input.pInfo) return E_INVALIDARG;
+  if (input.Type == D3DDDICAPS_GETFORMATCOUNT || input.Type == D3DDDICAPS_GETFORMATDATA) {
+    std::array<FORMATOP, std::size(formats) + std::size(dxvk::umd::dxva9Formats)> available;
+    UINT count = UINT(std::size(formats));
+    std::copy(std::begin(formats), std::end(formats), available.begin());
+    for (const auto format : dxvk::umd::dxva9Formats) {
+      if (dxvk::umd::dxva9SupportsFormat(profiles, format))
+        available[count++] = {format, FORMATOP_OFFSCREENPLAIN | FORMATOP_CONVERT_TO_ARGB, 0, 0, 0};
+    }
+    const bool queryCount = input.Type == D3DDDICAPS_GETFORMATCOUNT;
+    if (!input.pData || input.DataSize != (queryCount ? sizeof(count) : count * sizeof(FORMATOP))) return E_INVALIDARG;
+    if (queryCount) std::memcpy(input.pData, &count, sizeof(count));
+    else std::memcpy(input.pData, available.data(), input.DataSize);
+    return S_OK;
+  }
   UINT size = 0;
   switch (input.Type) {
-    case D3DDDICAPS_GETFORMATCOUNT:
     case D3DDDICAPS_GETD3DQUERYCOUNT: size = sizeof(UINT); break;
     case D3DDDICAPS_GETD3D9CAPS:
       size = sizeof(D3DCAPS9); break;
-    case D3DDDICAPS_GETFORMATDATA: size = sizeof(formats); break;
     case D3DDDICAPS_GETD3DQUERYDATA: size = sizeof(queries); break;
     case D3DDDICAPS_GETGAMMARAMPCAPS: size = sizeof(DDIGAMMACAPS); break;
     default: return D3DERR_NOTAVAILABLE;
   }
   if (input.DataSize != size || !input.pData) return E_INVALIDARG;
   switch (input.Type) {
-    case D3DDDICAPS_GETFORMATCOUNT: {
-      const UINT count = _countof(formats); std::memcpy(input.pData, &count, size); break;
-    }
     case D3DDDICAPS_GETD3DQUERYCOUNT: {
       const UINT count = _countof(queries); std::memcpy(input.pData, &count, size); break;
     }
     case D3DDDICAPS_GETD3D9CAPS: {
       const auto caps = nativeCaps(); std::memcpy(input.pData, &caps, size); break;
     }
-    case D3DDDICAPS_GETFORMATDATA: std::memcpy(input.pData, formats, size); break;
     case D3DDDICAPS_GETD3DQUERYDATA: std::memcpy(input.pData, queries, size); break;
     case D3DDDICAPS_GETGAMMARAMPCAPS: std::memset(input.pData, 0, size); break;
     default: return E_FAIL;
@@ -135,12 +150,12 @@ HRESULT APIENTRY getCaps(HANDLE handle, const D3DDDIARG_GETCAPS* args) {
 }
 
 HRESULT APIENTRY createDevice(HANDLE handle, D3DDDIARG_CREATEDEVICE* args) {
-  LUID luid;
+  dxvk::umd::Adapter9 adapter;
   {
     std::lock_guard lock(adaptersMutex);
     auto entry = adapters.find(handle);
     if (entry == adapters.end()) return E_INVALIDARG;
-    luid = entry->second;
+    adapter = entry->second;
   }
   if (!args || !args->pDeviceFuncs) return E_INVALIDARG;
   try {
@@ -148,7 +163,7 @@ HRESULT APIENTRY createDevice(HANDLE handle, D3DDDIARG_CREATEDEVICE* args) {
     auto output = local.pDeviceFuncs;
     D3DDDI_DEVICEFUNCS table = {};
     local.pDeviceFuncs = &table;
-    HRESULT hr = dxvk::umd::createAdapterDevice9(luid, &local);
+    HRESULT hr = dxvk::umd::createAdapterDevice9(adapter, &local);
     if (FAILED(hr)) return hr;
     {
       std::lock_guard lock(adaptersMutex);
@@ -176,14 +191,15 @@ extern "C" HRESULT APIENTRY OpenAdapter(D3DDDIARG_OPENADAPTER* args) {
       !args->pAdapterCallbacks->pfnQueryAdapterInfoCb) return E_INVALIDARG;
   if (args->Interface != 9) return D3DERR_NOTAVAILABLE;
   auto output = args->pAdapterFuncs;
-  LUID luid;
-  HRESULT hr = dxvk::umd::queryAdapterLuid(args->hAdapter, *args->pAdapterCallbacks, luid);
+  dxvk::umd::Adapter9 adapter{};
+  adapter.runtime = args->hAdapter;
+  HRESULT hr = dxvk::umd::queryAdapterLuid(adapter.runtime, *args->pAdapterCallbacks, adapter.luid, nullptr, &adapter.videoProfiles);
   if (FAILED(hr)) return hr == DXGI_ERROR_UNSUPPORTED ? D3DERR_NOTAVAILABLE : hr;
   try {
     std::lock_guard lock(adaptersMutex);
     if (!nextAdapter) return E_OUTOFMEMORY;
     auto token = reinterpret_cast<HANDLE>(nextAdapter++);
-    adapters.emplace(token, luid);
+    adapters.emplace(token, adapter);
     *output = {getCaps, createDevice, closeAdapter};
     args->hAdapter = token;
     args->DriverVersion = dxvk::umd::d3d9DriverVersion;

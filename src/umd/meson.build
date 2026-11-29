@@ -3,7 +3,8 @@ native9 = []
 umd_objects = qcdx_d3d11_objects
 umd_exports = 'qcdx_dxvk.def'
 if get_option('enable_d3d9')
-  native9 = files('umd_d3d9_adapter.cpp', 'umd_d3d9_device.cpp', 'umd_d3d9_backend.cpp')
+  native9 = files('umd_d3d9_adapter.cpp', 'umd_d3d9_device.cpp', 'umd_d3d9_backend.cpp',
+    'umd_d3d9_video.cpp', 'umd_d3d9_video_blt.cpp')
   umd_objects = [umd_objects, qcdx_d3d9_objects]
   umd_exports = 'qcdx_dxvk_d3d9.def'
 endif

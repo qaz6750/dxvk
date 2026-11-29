@@ -15,6 +15,8 @@ struct D3D9Backend::State {
   Rc<DxvkDevice> device;
   Com<D3D9InterfaceEx> parent;
   Com<D3D9DeviceEx> d3d;
+  Com<IDirect3DSurface9> videoUpload;
+  UINT videoWidth = 0, videoHeight = 0;
 };
 
 struct D3D9SurfaceResource::State {
@@ -322,6 +324,27 @@ HRESULT D3D9Backend::colorFill(D3D9SurfaceResource& surface, const RECT& area, D
   return m_state->d3d->ColorFill(surface.m_state->surface.ptr(), &area, color);
 }
 
+HRESULT D3D9Backend::blitVideo(D3D9SurfaceResource& destination, const RECT& dstRect,
+    const BYTE* source, UINT width, UINT height, UINT pitch, bool tenBit,
+    const D3D9VideoColor& color, const RECT& srcRect, bool linear) {
+  auto& state = *m_state;
+  if (width != state.videoWidth || height != state.videoHeight) {
+    // DXVK backs this conversion surface with a storage-capable BGRA8 image.
+    // The packed NV12/P010 input lives in the command's staging buffer.
+    Com<IDirect3DSurface9> upload;
+    HRESULT hr = state.d3d->CreateOffscreenPlainSurface(width, height,
+      D3DFORMAT(MAKEFOURCC('N', 'V', '1', '2')), D3DPOOL_DEFAULT, &upload, nullptr);
+    if (hr != S_OK || !upload) return FAILED(hr) ? hr : E_FAIL;
+    state.videoUpload = std::move(upload);
+    state.videoWidth = width;
+    state.videoHeight = height;
+  }
+  HRESULT hr = state.d3d->UploadNativeVideo(state.videoUpload.ptr(), source, pitch, tenBit, color);
+  if (FAILED(hr)) return hr;
+  return state.d3d->StretchRect(state.videoUpload.ptr(), &srcRect, destination.m_state->surface.ptr(),
+                                &dstRect, linear ? D3DTEXF_LINEAR : D3DTEXF_POINT);
+}
+
 HRESULT D3D9Backend::createTexture(const D3D9SurfaceDesc* levels, UINT count,
     std::unique_ptr<D3D9TextureResource>& output,
     std::vector<std::unique_ptr<D3D9SurfaceResource>>& outputSurfaces) {
@@ -441,7 +464,7 @@ HRESULT D3D9Backend::readSurface(D3D9SurfaceResource& resource, std::vector<uint
 
 HRESULT D3D9Backend::copySurface(D3D9SurfaceResource& destination, const RECT& destinationRect,
                                D3D9SurfaceResource& source, const RECT& sourceRect,
-                               const D3D9SurfaceUpload* upload) {
+                               const D3D9SurfaceUpload* upload, bool linear) {
   auto& dst = *destination.m_state;
   auto& src = *source.m_state;
   if (src.desc.systemMemory && dst.desc.systemMemory)
@@ -475,11 +498,12 @@ HRESULT D3D9Backend::copySurface(D3D9SurfaceResource& destination, const RECT& d
     if (FAILED(hr)) return hr;
     hr = m_state->d3d->StretchRect(src.surface.ptr(), &sourceRect, temporary.ptr(), nullptr, D3DTEXF_NONE);
     if (FAILED(hr)) return hr;
-    return m_state->d3d->StretchRect(temporary.ptr(), nullptr, dst.surface.ptr(), &destinationRect, D3DTEXF_NONE);
+    return m_state->d3d->StretchRect(temporary.ptr(), nullptr, dst.surface.ptr(), &destinationRect,
+                                     linear ? D3DTEXF_LINEAR : D3DTEXF_NONE);
   }
   if (!dst.desc.systemMemory)
     return m_state->d3d->StretchRect(src.surface.ptr(), &sourceRect,
-                                    dst.surface.ptr(), &destinationRect, D3DTEXF_NONE);
+                                    dst.surface.ptr(), &destinationRect, linear ? D3DTEXF_LINEAR : D3DTEXF_NONE);
 
   // Read back the actual GPU surface before copying the requested region.
   // This also handles caller-owned system memory with an arbitrary row pitch.

@@ -10,6 +10,13 @@
 
 namespace dxvk {
 
+  struct D3D9VideoPushConstants {
+    VkExtent2D extent;
+    uint32_t tenBit;
+    D3D9VideoColor color;
+  };
+  static_assert(sizeof(D3D9VideoPushConstants) == 40);
+
   D3D9FormatHelper::D3D9FormatHelper(const Rc<DxvkDevice>& device)
   : m_device          (device)
   , m_layout          (CreatePipelineLayout()) {
@@ -39,7 +46,7 @@ namespace dxvk {
       }
 
       case D3D9ConversionFormat_NV12:
-        ConvertGenericFormat(ctx, conversionFormat, dstImage, dstSubresource, srcSlice, VK_FORMAT_R16_UINT, { 2u, 1u });
+        ConvertVideo(ctx, dstImage, dstSubresource, srcSlice, false, {});
         break;
 
       case D3D9ConversionFormat_YV12:
@@ -68,6 +75,15 @@ namespace dxvk {
   }
 
 
+  void D3D9FormatHelper::ConvertVideo(
+    const Rc<DxvkCommandList>& ctx, const Rc<DxvkImage>& dstImage,
+          VkImageSubresourceLayers dstSubresource, const DxvkBufferSlice& srcSlice,
+          bool tenBit, const D3D9VideoColor& color) {
+    ConvertGenericFormat(ctx, { D3D9ConversionFormat_NV12 }, dstImage, dstSubresource, srcSlice,
+      tenBit ? VK_FORMAT_R32_UINT : VK_FORMAT_R16_UINT, { 2u, 1u }, &color);
+  }
+
+
   void D3D9FormatHelper::ConvertGenericFormat(
     const Rc<DxvkCommandList>&          ctx,
           D3D9_CONVERSION_FORMAT_INFO   videoFormat,
@@ -75,7 +91,8 @@ namespace dxvk {
           VkImageSubresourceLayers      dstSubresource,
     const DxvkBufferSlice&              srcSlice,
           VkFormat                      bufferFormat,
-          VkExtent2D                    macroPixelRun) {
+          VkExtent2D                    macroPixelRun,
+    const D3D9VideoColor*               color) {
     DxvkImageViewKey imageViewInfo;
     imageViewInfo.viewType  = VK_IMAGE_VIEW_TYPE_2D;
     imageViewInfo.format    = dstImage->info().format;
@@ -113,9 +130,11 @@ namespace dxvk {
     ctx->cmdBindPipeline(DxvkCmdBuffer::ExecBuffer,
       VK_PIPELINE_BIND_POINT_COMPUTE, m_pipelines[videoFormat.FormatType]);
 
-    ctx->bindResources(DxvkCmdBuffer::ExecBuffer,
-      m_layout, descriptors.size(), descriptors.data(),
-      sizeof(imageExtent), &imageExtent);
+    const D3D9VideoPushConstants args = {
+      { imageExtent.width, imageExtent.height }, bufferFormat == VK_FORMAT_R32_UINT,
+      color ? *color : D3D9VideoColor{} };
+    ctx->bindResources(DxvkCmdBuffer::ExecBuffer, m_layout, descriptors.size(), descriptors.data(),
+      color ? sizeof(args) : sizeof(VkExtent2D), &args);
 
     ctx->cmdDispatch(DxvkCmdBuffer::ExecBuffer,
       ((imageExtent.width + 7u) / 8u),
@@ -159,7 +178,7 @@ namespace dxvk {
     }};
 
     return m_device->createBuiltInPipelineLayout(0u, VK_SHADER_STAGE_COMPUTE_BIT,
-      sizeof(VkExtent2D), bindings.size(), bindings.data());
+      sizeof(D3D9VideoPushConstants), bindings.size(), bindings.data());
   }
 
 

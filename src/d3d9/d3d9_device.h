@@ -47,6 +47,7 @@ namespace dxvk {
   class D3D9Query;
   class D3D9StateBlock;
   class D3D9FormatHelper;
+  struct D3D9VideoColor;
   class D3D9UserDefinedAnnotation;
 
   enum class D3D9CmdType : uint32_t {
@@ -1103,6 +1104,8 @@ namespace dxvk {
 
     HRESULT InitializeNativeOffscreen();
     HRESULT SetNativeWInfo(float wNear, float wFar);
+    HRESULT UploadNativeVideo(IDirect3DSurface9* destination, const BYTE* source, UINT pitch,
+                              bool tenBit, const D3D9VideoColor& color);
 
     // The native DDI can unbind RT0. The public D3D9 API keeps its non-null
     // RT0 contract; native resources still require this device's ownership.

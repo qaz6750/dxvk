@@ -31,6 +31,7 @@ private:
   const VideoRuntime* m_runtime = nullptr;
   std::vector<BYTE> m_chunk;
   HANDLE m_context = nullptr;
+  HANDLE m_pollTimer = nullptr;
   D3DDDICB_CREATECONTEXT* m_creating = nullptr;
   void* m_commands = nullptr;
   UINT m_capacity = 0;

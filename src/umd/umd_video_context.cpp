@@ -75,7 +75,10 @@ HRESULT VideoContext::open(const VideoRuntime& runtime, const qcdx_video_desc& d
     hr = request(msg);
     if (hr == S_OK && !(m_session = msg.session)) hr = E_FAIL;
   }
-  if (hr != S_OK) close();
+  if (hr == S_OK)
+    m_pollTimer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                         TIMER_MODIFY_STATE | SYNCHRONIZE);
+  else close();
   return hr;
 }
 
@@ -122,6 +125,7 @@ HRESULT VideoContext::decode(UINT index, const VideoFrameBuffers& buffers, std::
     }
     if (hr == S_OK) hr = submit();
     const ULONGLONG start = GetTickCount64();
+    UINT pollUs = 125;
     for (UINT done = 0; hr == S_OK && done < image.size();) {
       msg = {};
       msg.operation = QCDX_VIDEO_READ;
@@ -130,7 +134,14 @@ HRESULT VideoContext::decode(UINT index, const VideoFrameBuffers& buffers, std::
       hr = request(msg, nullptr, image.data() + done);
       if (hr == E_PENDING) {
         if (GetTickCount64() - start >= 5000) { hr = DXGI_ERROR_DEVICE_HUNG; break; }
-        Sleep(1);
+        // Sleep until the next read without rounding short firmware replies
+        // up to the process's default Windows timer tick.
+        LARGE_INTEGER due;
+        due.QuadPart = -10LL * pollUs;
+        if (!m_pollTimer || !SetWaitableTimer(m_pollTimer, &due, 0, nullptr, nullptr, FALSE)
+            || WaitForSingleObject(m_pollTimer, 16) == WAIT_FAILED)
+          Sleep(1);
+        pollUs = std::min(pollUs * 2, 1000u);
         hr = S_OK;
       } else if (hr == S_FALSE) {
         image.clear();
@@ -151,6 +162,7 @@ HRESULT VideoContext::decode(UINT index, const VideoFrameBuffers& buffers, std::
 HRESULT VideoContext::close() {
   if (m_closed) return S_OK;
   m_closed = true;
+  if (m_pollTimer) CloseHandle(std::exchange(m_pollTimer, nullptr));
   if (!m_context && m_creating) m_context = std::exchange(m_creating->hContext, nullptr);
   if (!m_context) return S_OK;
   HRESULT hr = S_OK;

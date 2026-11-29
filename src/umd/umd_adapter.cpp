@@ -119,12 +119,14 @@ static HRESULT openAdapter(D3D10DDIARG_OPENADAPTER* args, Table* output) {
       !args->pAdapterCallbacks || !args->pAdapterCallbacks->pfnQueryAdapterInfoCb) return E_INVALIDARG;
   args->hAdapter = {};
   LUID luid;
-  UINT features = 0;
-  HRESULT hr = dxvk::umd::queryAdapterLuid(args->hRTAdapter.handle, *args->pAdapterCallbacks, luid, &features);
+  UINT features = 0, videoProfiles = 0;
+  HRESULT hr = dxvk::umd::queryAdapterLuid(args->hRTAdapter.handle, *args->pAdapterCallbacks, luid, &features, &videoProfiles);
   if (FAILED(hr)) return hr;
   try {
     auto identity = std::make_shared<dxvk::umd::AdapterIdentity>();
     identity->luid = luid;
+    identity->runtimeAdapter = args->hRTAdapter.handle;
+    identity->videoProfiles = videoProfiles;
     identity->gpuPublish = (features & QCDX_CAP_GPU_PUBLISH) != 0;
     identity->scanoutGamma = (features & QCDX_CAP_SCANOUT_GAMMA) != 0;
     std::lock_guard lock(adaptersMutex);

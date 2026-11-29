@@ -9,7 +9,7 @@ if get_option('enable_d3d9')
 endif
 shared_library('qcdx_dxvk', native9,
   'umd_adapter.cpp', 'umd_ddi.cpp', 'umd_allocation.cpp',
-  'umd_backend.cpp', 'umd_renderer.cpp', 'umd_shader.cpp', 'umd_shader11.cpp',
+  'umd_video_context.cpp', 'umd_video_formats.c', 'umd_backend.cpp', 'umd_renderer.cpp', 'umd_shader.cpp', 'umd_shader11.cpp',
   wrc_generator.process('version.rc'),
   objects             : umd_objects,
   dependencies        : [dxvk_dep, dxbc_spirv_dep, lib_gdi32, lib_dxgi],

@@ -9,6 +9,19 @@ HRESULT createResourceData11(Device* device, const D3D11DDIARG_CREATERESOURCE* a
   if (!args || !args->pMipInfoList || !args->MipLevels || !args->ArraySize
       || args->MipLevels > D3D11_REQ_MIP_LEVELS
       || args->ArraySize > D3D11_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION) return E_INVALIDARG;
+  if (args->BindFlags & D3D11_DDI_BIND_DECODER) {
+    if (!device->video.profiles || args->pPrimaryDesc || args->pInitialDataUP || args->MiscFlags
+        || args->MipLevels != 1 || args->SampleDesc.Count != 1 || args->SampleDesc.Quality)
+      return DXGI_ERROR_UNSUPPORTED;
+    if (args->ResourceDimension == D3D10DDIRESOURCE_BUFFER) {
+      if (args->BindFlags != D3D11_DDI_BIND_DECODER || std::find(std::begin(decodeBufferTypes), std::end(decodeBufferTypes), args->DecoderBufferType) == std::end(decodeBufferTypes))
+        return E_INVALIDARG;
+      resource->decoderBuffer = args->DecoderBufferType;
+    } else if (args->ResourceDimension != D3D10DDIRESOURCE_TEXTURE2D
+        || !(device->video.profiles & formatProfiles(args->Format)) || args->Usage != D3D10_DDI_USAGE_DEFAULT || args->MapFlags
+        || (args->BindFlags & ~(D3D11_DDI_BIND_DECODER | D3D10_DDI_BIND_SHADER_RESOURCE))
+        || ((args->pMipInfoList[0].TexelWidth | args->pMipInfoList[0].TexelHeight) & 1)) return E_INVALIDARG;
+  }
   UINT misc = 0, bindings = 0;
   if (!dxvk::umd::resource11Flags(*args, misc, bindings)) return E_INVALIDARG;
   if (args->pPrimaryDesc || (args->BindFlags & D3D10_DDI_BIND_PRESENT)
@@ -50,6 +63,11 @@ HRESULT createResourceData11(Device* device, const D3D11DDIARG_CREATERESOURCE* a
   if (args->ResourceDimension == D3D10DDIRESOURCE_BUFFER) {
     D3D11_BUFFER_DESC desc = {};
     if (!dxvk::umd::buffer11Desc(*args, desc)) return E_INVALIDARG;
+    if (resource->decoderBuffer != D3D11_1DDI_VIDEO_DECODER_BUFFER_UNKNOWN) {
+      // DXVA data stays on the CPU until it is captured for the video node.
+      desc.Usage = D3D11_USAGE_STAGING;
+      desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE;
+    }
     ComPtr<ID3D11Buffer> buffer;
     hr = device->backend->CreateBuffer(&desc, data, &buffer); resource->backend = buffer;
   } else {

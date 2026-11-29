@@ -5,6 +5,14 @@
 
 namespace dxvk::umd {
 
+inline uint32_t planar420SampleBytes(DXGI_FORMAT format) {
+  switch (format) {
+    case DXGI_FORMAT_NV12: return 1;
+    case DXGI_FORMAT_P010: return 2;
+    default: return 0;
+  }
+}
+
 // Only ordinary uncompressed color formats have one independent texel per
 // element. Block-compressed, depth/stencil, packed and planar formats stay
 // rejected until their own region/alignment/plane contracts are implemented.

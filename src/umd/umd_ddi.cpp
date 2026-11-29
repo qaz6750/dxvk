@@ -33,6 +33,8 @@
 #include "umd_d3d11_desc.h"
 #include "umd_input_format.h"
 #include "umd_private_children.h"
+#include "umd_video_context.h"
+#include "umd_video_formats.h"
 
 #include <wrl/client.h>
 #include <d3d11_1.h>
@@ -83,6 +85,7 @@ struct Device {
   bool scanoutGamma = false;
   D3D11_PRIMITIVE_TOPOLOGY topology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
   dxvk::umd::RuntimeMemory memory;
+  dxvk::umd::VideoRuntime video;
   bool graphicsShadersReady = false;
   bool vertexBound = false;
   bool pixelBound = false;
@@ -128,10 +131,9 @@ struct Device {
     dxvk::umd::RuntimeService::Scope scope(service.get());
     HRESULT result = S_OK;
     try {
-      clearRegisteredChildren(this);
-      // Backend release can join workers that need runtime callbacks. Pump
-      // those requests on this DDI caller while release runs separately.
+      // Serialize child teardown with any active DDI using these contexts.
       service->drain([&] {
+        clearRegisteredChildren(this);
         for (auto& bindings : classBindings) { bindings.pointers.clear(); bindings.owners.clear(); }
         inputLayout.reset();
         rotationScratch.Reset(); predicate.Reset(); context1.Reset(); context.Reset(); backend.Reset();
@@ -144,6 +146,7 @@ struct Device {
       const HRESULT presentResult = memory.closeDeviceAllocations();
       if (FAILED(presentResult)) result = presentResult;
     } catch (...) { result = E_FAIL; }
+    video.device = nullptr;
     service->close();
     return result;
   }
@@ -226,6 +229,7 @@ struct DeviceEntry<Result (APIENTRY *)(D3D10DDI_HDEVICE, Args...), function, pre
       if constexpr (std::is_void_v<Result>) return;
       // A retired owner cannot flush and its staging resources are busy.
       else if constexpr (isFlushEntry<function>) return FALSE;
+      else if constexpr (std::is_same_v<Result, HRESULT>) return DXGI_ERROR_DEVICE_REMOVED;
       else if constexpr (std::is_same_v<Result, BOOL>) return TRUE;
       else return Result{};
     }
@@ -263,6 +267,7 @@ struct DeviceEntry<Result (APIENTRY *)(D3D10DDI_HDEVICE, Args...), function, pre
         if (!operation.owner->retired) operation.owner->error(DXGI_ERROR_DEVICE_REMOVED);
         if constexpr (std::is_void_v<Result>) return;
         else if constexpr (isFlushEntry<function>) return FALSE;
+        else if constexpr (std::is_same_v<Result, HRESULT>) return DXGI_ERROR_DEVICE_REMOVED;
         else if constexpr (std::is_same_v<Result, BOOL>) return TRUE;
         else return Result{};
       }
@@ -286,6 +291,7 @@ struct PresentSurface {
 struct Resource {
   Device* owner = nullptr;
   UINT nativeBindFlags = 0;
+  D3D11_1DDI_VIDEO_DECODER_BUFFER_TYPE decoderBuffer = D3D11_1DDI_VIDEO_DECODER_BUFFER_UNKNOWN;
   DXGI_FORMAT nativeFormat = DXGI_FORMAT_UNKNOWN;
   ComPtr<ID3D11Resource> backend;
   // Present callbacks can destroy and reclaim the runtime's Resource bytes.
@@ -493,7 +499,9 @@ void retireRegisteredQuery(Device* device, Query& query) noexcept {
   retireRegisteredChild(device, query, query.backend,
     query.additionalStreams[0], query.additionalStreams[1], query.additionalStreams[2]);
 }
+void clearVideoChildren(Device* device) noexcept;
 void clearRegisteredChildren(Device* device) noexcept {
+  clearVideoChildren(device);
   queryStorage.clear(device->service, [&](auto query) { retireRegisteredQuery(device, *query); });
   layoutStorage.clear(device->service, [&](auto layout) { retireRegisteredChild(device, *layout, layout->backend); });
 }
@@ -1541,7 +1549,7 @@ bool subresourceInfo(Resource* resource, UINT index, SubresourceInfo& info,
     // BC metadata is opt-in. Uploads and regional copies each validate their
     // own byte span or source/destination block geometry.
     if (allowBlockCompressed) info.blockBytes = dxvk::umd::transferBlockBytes(info.format);
-    return info.texelBytes != 0 || info.blockBytes != 0 || info.format == DXGI_FORMAT_NV12;
+    return info.texelBytes != 0 || info.blockBytes != 0 || dxvk::umd::planar420SampleBytes(info.format);
   }
   if (info.dimension == D3D11_RESOURCE_DIMENSION_TEXTURE3D) {
     ComPtr<ID3D11Texture3D> texture;
@@ -1593,7 +1601,7 @@ void APIENTRY copyRegion1(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE dst, UINT dstIn
     device->error(E_INVALIDARG); return;
   }
   if (box.left == box.right || box.top == box.bottom || box.front == box.back) return;
-  if ((source.format == DXGI_FORMAT_NV12 && ((x | y | box.left | box.right | box.top | box.bottom) & 1))
+  if ((dxvk::umd::planar420SampleBytes(source.format) && ((x | y | box.left | box.right | box.top | box.bottom) & 1))
       || (!device->context1 && get(src)->backend.Get() == get(dst)->backend.Get() && srcIndex == dstIndex)
       || ((source.blockBytes || destination.blockBytes)
         && (source.dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D
@@ -1667,10 +1675,10 @@ void APIENTRY updateResource1(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE dst, UINT i
   const uint64_t addressable = source
     ? uint64_t(UINTPTR_MAX) - reinterpret_cast<uintptr_t>(source) + 1 : 0;
   const UINT height = box.bottom - box.top;
-  const bool planar = destination.format == DXGI_FORMAT_NV12;
-  if (planar && ((box.left | box.top | box.right | box.bottom) & 1)) { device->error(E_INVALIDARG); return; }
-  const bool validSpan = planar
-    ? dxvk::umd::uploadSpan(box.right - box.left, height + height / 2, 1, rowPitch, true, addressable, requiredBytes)
+  const UINT planarSampleBytes = dxvk::umd::planar420SampleBytes(destination.format);
+  if (planarSampleBytes && ((box.left | box.top | box.right | box.bottom) & 1)) { device->error(E_INVALIDARG); return; }
+  const bool validSpan = planarSampleBytes
+    ? dxvk::umd::uploadSpan(box.right - box.left, height + height / 2, planarSampleBytes, rowPitch, true, addressable, requiredBytes)
     : destination.blockBytes
     ? dxvk::umd::uploadBlockSpan(destination.width, destination.height,
         {box.left, box.top, box.right, box.bottom}, destination.blockBytes,
@@ -1713,7 +1721,11 @@ void APIENTRY mapResource(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE resource,
   try {
     device->error(dxvk::umd::mapSubresource(type, flags, out,
       [&](D3D11_MAP apiType, UINT apiFlags, D3D11_MAPPED_SUBRESOURCE* mapped) {
-        return device->context->Map(get(resource)->backend.Get(), subresource, apiType, apiFlags, mapped);
+        auto src = get(resource);
+        if (src->decoderBuffer != D3D11_1DDI_VIDEO_DECODER_BUFFER_UNKNOWN
+            && (apiType == D3D11_MAP_WRITE_DISCARD || apiType == D3D11_MAP_WRITE_NO_OVERWRITE))
+          apiType = D3D11_MAP_WRITE;
+        return device->context->Map(src->backend.Get(), subresource, apiType, apiFlags, mapped);
       }));
   } catch (const std::bad_alloc&) { device->error(E_OUTOFMEMORY); }
     catch (...) { device->error(E_FAIL); }
@@ -3207,6 +3219,7 @@ HRESULT APIENTRY present(DXGI_DDI_ARG_PRESENT* args) {
 SIZE_T dxvk::umd::privateDeviceSize() { return sizeof(DevicePrivate); }
 
 namespace {
+#include "umd_video_ddi.inl"
 #include "umd_d3d11_ddi.inl"
 #include "umd_d3d11_shader.inl"
 #include "umd_d3d11_1_ddi.inl"
@@ -3257,6 +3270,7 @@ void populateDeviceFunctions(Table* table) {
   table->pfnResourceCopy = deviceEntry<copyResource, true>;
   table->pfnResourceResolveSubresource = deviceEntry<resolveResource, true>;
   if constexpr (modern) table->pfnCheckFormatSupport = deviceEntry<checkCaptureFormat>;
+  else if constexpr (extended) table->pfnCheckFormatSupport = deviceEntry<checkDecoderFormatSupport>;
   else table->pfnCheckFormatSupport = deviceEntry<checkFormat>;
   if constexpr (modern) table->pfnCheckMultisampleQualityLevels = deviceEntry<checkSampleQuality>;
   else table->pfnCheckMultisampleQualityLevels = deviceEntry<checkMultisample>;
@@ -3458,6 +3472,12 @@ HRESULT createDdiDevice(const dxvk::umd::AdapterIdentity& adapter, D3D10DDIARG_C
   device->scanoutGamma = adapter.scanoutGamma;
   if constexpr (isD3D11) device->callbacks11 = callbacks;
   else device->callbacks10 = callbacks;
+  if constexpr (wddmDeviceTable<Table> || std::is_same_v<Table, D3D11_1DDI_DEVICEFUNCS>) {
+    const auto cb = native->pKTCallbacks;
+    if (cb->pfnEscapeCb && cb->pfnCreateContextCb && cb->pfnDestroyContextCb && cb->pfnRenderCb)
+      device->video = {adapter.runtimeAdapter, native->hRTDevice.handle, cb->pfnEscapeCb,
+        cb->pfnCreateContextCb, cb->pfnDestroyContextCb, cb->pfnRenderCb, adapter.videoProfiles};
+  }
   device->memory.initialize(native->hRTDevice.handle, *native->pKTCallbacks,
     native->DXGIBaseDDI.pDXGIBaseCallbacks, adapter.gpuPublish, native->Interface >= D3DWDDM2_1_DDI_INTERFACE_VERSION);
 
@@ -3468,6 +3488,12 @@ HRESULT createDdiDevice(const dxvk::umd::AdapterIdentity& adapter, D3D10DDIARG_C
   });
   if (hr != S_OK) return FAILED(hr) ? hr : E_FAIL;
   if (!device->backend || !device->context) return E_FAIL;
+  for (auto format : {DXGI_FORMAT_NV12, DXGI_FORMAT_P010}) {
+    const UINT profiles = formatProfiles(format);
+    UINT support = 0;
+    if ((device->video.profiles & profiles) && (device->backend->CheckFormatSupport(format, &support) != S_OK
+        || !(support & D3D11_FORMAT_SUPPORT_TEXTURE2D))) device->video.profiles &= ~profiles;
+  }
   if constexpr (wddmDeviceTable<Table> || std::is_same_v<Table, D3D11_1DDI_DEVICEFUNCS>) {
     const auto hr1 = device->context.As(&device->context1);
     if (FAILED(hr1)) return hr1;
@@ -3528,7 +3554,8 @@ HRESULT createDdiDevice(const dxvk::umd::AdapterIdentity& adapter, D3D10DDIARG_C
     else if constexpr (std::is_same_v<Table, D3DWDDM2_1DDI_DEVICEFUNCS>)
       populateDxgi(native->DXGIBaseDDI.pDXGIDDIBaseFunctions6);
     else populateDxgi(native->DXGIBaseDDI.pDXGIDDIBaseFunctions6_1);
-    if (native->ppfnRetrieveSubObject) *native->ppfnRetrieveSubObject = nullptr;
+    if (native->ppfnRetrieveSubObject)
+      *native->ppfnRetrieveSubObject = deviceEntry<retrieveVideoFunctions>;
   } else if (dxvk::umd::nativeDxgiUses1_1(native->Interface, native->Version))
     populateDxgi(native->DXGIBaseDDI.pDXGIDDIBaseFunctions2);
   else populateDxgi(native->DXGIBaseDDI.pDXGIDDIBaseFunctions);

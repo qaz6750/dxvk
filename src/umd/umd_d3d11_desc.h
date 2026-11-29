@@ -14,13 +14,15 @@ constexpr bool resource11Flags(const D3D11DDIARG_CREATERESOURCE& native,
     | D3D11_DDI_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS
     | D3D11_DDI_RESOURCE_MISC_BUFFER_STRUCTURED | D3D11_DDI_RESOURCE_MISC_RESOURCE_CLAMP;
   constexpr UINT bind = D3D10_DDI_BIND_PIPELINE_MASK | D3D10_DDI_BIND_PRESENT
-    | D3D11_DDI_BIND_UNORDERED_ACCESS;
+    | D3D11_DDI_BIND_UNORDERED_ACCESS | D3D11_DDI_BIND_DECODER;
   if ((resourceMiscFlags(native) & ~known) || (native.BindFlags & ~bind)
       || (native.MapFlags & ~D3D10_DDI_CPU_ACCESS_MASK)) return false;
   misc = 0;
   bindings = native.BindFlags & D3D10_DDI_BIND_PIPELINE_MASK;
   // Native UAV bind is 0x100; the public D3D11 resource bind is 0x80.
   if (native.BindFlags & D3D11_DDI_BIND_UNORDERED_ACCESS) bindings |= D3D11_BIND_UNORDERED_ACCESS;
+  // Decoder resources keep their native bind flag in Resource. The private
+  // DXVK texture receives decoded planes through an ordinary transfer.
   if (native.MiscFlags & D3D10_DDI_RESOURCE_AUTO_GEN_MIP_MAP) misc |= D3D11_RESOURCE_MISC_GENERATE_MIPS;
   if (native.MiscFlags & D3D11_DDI_RESOURCE_MISC_DRAWINDIRECT_ARGS) misc |= D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS;
   if (native.MiscFlags & D3D11_DDI_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS) misc |= D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;

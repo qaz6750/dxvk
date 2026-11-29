@@ -173,7 +173,7 @@ void APIENTRY createLayoutResource(D3D10DDI_HDEVICE h, const D3D11DDIARG_CREATER
 }
 
 void APIENTRY checkCaptureFormat(D3D10DDI_HDEVICE h, DXGI_FORMAT format, UINT* out) {
-  if (format != DXGI_FORMAT_NV12) { checkFormat(h, format, out); return; }
+  if (format != DXGI_FORMAT_NV12) { checkDecoderFormatSupport(h, format, out); return; }
   auto device = get(h);
   if (!out) { device->error(E_INVALIDARG); return; }
   UINT support = 0;
@@ -181,7 +181,9 @@ void APIENTRY checkCaptureFormat(D3D10DDI_HDEVICE h, DXGI_FORMAT format, UINT* o
   *out = dxvk::umd::nativeFormatCaps(format, support);
   if (hr == S_OK && (support & D3D11_FORMAT_SUPPORT_TEXTURE2D) && device->memory.available())
     *out |= D3D11_1DDI_FORMAT_SUPPORT_CAPTURE;
-  else if (FAILED(hr)) device->error(hr);
+  if (hr == S_OK && (support & D3D11_FORMAT_SUPPORT_TEXTURE2D) && (device->video.profiles & formatProfiles(format)))
+    *out |= D3D11_1DDI_FORMAT_SUPPORT_DECODER_OUTPUT;
+  if (FAILED(hr)) device->error(hr);
 }
 
 template<typename Request>

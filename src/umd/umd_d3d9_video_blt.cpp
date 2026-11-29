@@ -43,6 +43,10 @@ static bool videoColor(const DXVADDI_EXTENDEDFORMAT& format, bool tenBit, D3D9Vi
   color.blueCb = 2.0f * (1.0f - kb) * chromaScale;
   color.greenCb = -color.blueCb * kb / kg;
   color.greenCr = -color.redCr * kr / kg;
+  const bool fields = format.SampleFormat == DXVADDI_SampleFieldInterleavedEvenFirst
+                   || format.SampleFormat == DXVADDI_SampleFieldInterleavedOddFirst;
+  const bool progressiveChroma = format.VideoChromaSubsampling & DXVADDI_VideoChromaSubsampling_ProgressiveChroma;
+  color.interleavedChroma = fields && !progressiveChroma;
   return true;
 }
 

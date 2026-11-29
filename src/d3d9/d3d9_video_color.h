@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdint>
+
 namespace dxvk {
 
   struct D3D9VideoColor {
@@ -11,6 +13,7 @@ namespace dxvk {
     float greenCb      = -0.213f;
     float greenCr      = -0.533f;
     float blueCb       = 2.112f;
+    uint32_t interleavedChroma = 0;
   };
 
 }

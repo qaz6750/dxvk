@@ -12,6 +12,7 @@ layout(push_constant) uniform u_info_t {
   uint tenBit;
   float lumaOffset, chromaOffset, lumaScale;
   float redCr, greenCb, greenCr, blueCb;
+  uint interleavedChroma;
 } u_info;
 
 // Both input formats pack two samples into each texel-buffer element.
@@ -30,7 +31,15 @@ void main() {
 
   uint pitch = u_info.extent.x;
   vec2 y = (fetchPair(pos.y * pitch + pos.x) - u_info.lumaOffset) * u_info.lumaScale;
-  vec2 uv = fetchPair((u_info.extent.y + pos.y / 2u) * pitch + pos.x) - u_info.chromaOffset;
+  uint uvRow = pos.y / 2u;
+  if (u_info.interleavedChroma != 0u && u_info.extent.y >= 4u) {
+    // Each UV row serves two luma rows in the same field. A cropped bottom
+    // edge can leave fewer UV rows for one field, so repeat its own last row.
+    uint field = pos.y & 1u;
+    uint last = (u_info.extent.y / 2u - 1u - field) / 2u;
+    uvRow = 2u * min(pos.y / 4u, last) + field;
+  }
+  vec2 uv = fetchPair((u_info.extent.y + uvRow) * pitch + pos.x) - u_info.chromaOffset;
   vec3 rgb = vec3(u_info.redCr * uv.y,
     u_info.greenCb * uv.x + u_info.greenCr * uv.y, u_info.blueCb * uv.x);
 

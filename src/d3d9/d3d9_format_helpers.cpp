@@ -15,7 +15,7 @@ namespace dxvk {
     uint32_t tenBit;
     D3D9VideoColor color;
   };
-  static_assert(sizeof(D3D9VideoPushConstants) == 40);
+  static_assert(sizeof(D3D9VideoPushConstants) == 44);
 
   D3D9FormatHelper::D3D9FormatHelper(const Rc<DxvkDevice>& device)
   : m_device          (device)

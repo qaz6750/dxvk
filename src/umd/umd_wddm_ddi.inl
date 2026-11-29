@@ -145,8 +145,9 @@ void APIENTRY getResourceLayout(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE handle, U
 void APIENTRY createLayoutResource(D3D10DDI_HDEVICE h, const D3D11DDIARG_CREATERESOURCE* args,
     D3D10DDI_HRESOURCE out, D3D10DDI_HRTRESOURCE runtime) {
   if (args && args->TextureLayout != D3DWDDM2_0DDI_TL_UNDEFINED) {
-    const bool linear = (args->BindFlags & D3D11_DDI_BIND_CAPTURE) || (args->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED)
-      || args->pPrimaryDesc || (args->BindFlags & D3D10_DDI_BIND_PRESENT);
+    const bool linear = args->ResourceDimension == D3D10DDIRESOURCE_BUFFER || args->pPrimaryDesc
+      || (args->BindFlags & (D3D11_DDI_BIND_CAPTURE | D3D10_DDI_BIND_PRESENT))
+      || (args->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED);
     if (!linear || args->TextureLayout != D3DWDDM2_0DDI_TL_ROW_MAJOR || args->SampleDesc.Count != 1) {
       get(h)->error(DXGI_ERROR_UNSUPPORTED); return;
     }

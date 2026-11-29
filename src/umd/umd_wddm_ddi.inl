@@ -7,6 +7,20 @@ constexpr bool wddmDeviceTable = std::is_same_v<Table, D3DWDDM2_0DDI_DEVICEFUNCS
 template<typename Storage, typename Desc>
 SIZE_T APIENTRY viewStorageSize(D3D10DDI_HDEVICE, const Desc*) { return sizeof(Storage); }
 
+// The older backend view descriptor selects a YUV plane by its typed format.
+// Require the WDDM plane index and that inferred plane to agree.
+bool validViewPlane(DXGI_FORMAT resource, DXGI_FORMAT view, UINT plane) {
+  switch (resource) {
+    case DXGI_FORMAT_NV12:
+      return (plane == 0 && (view == DXGI_FORMAT_R8_UNORM || view == DXGI_FORMAT_R8_UINT))
+          || (plane == 1 && (view == DXGI_FORMAT_R8G8_UNORM || view == DXGI_FORMAT_R8G8_UINT));
+    case DXGI_FORMAT_P010:
+      return (plane == 0 && (view == DXGI_FORMAT_R16_UNORM || view == DXGI_FORMAT_R16_UINT))
+          || (plane == 1 && (view == DXGI_FORMAT_R16G16_UNORM || view == DXGI_FORMAT_R16G16_UINT));
+    default: return plane == 0;
+  }
+}
+
 // These revisions extend only the 2D view member with PlaneSlice. All
 // pre-existing view/union members keep their layout in the Windows ABI.
 template<typename Legacy, typename Modern, typename View, typename Runtime,
@@ -20,14 +34,9 @@ void APIENTRY createPlaneView(D3D10DDI_HDEVICE h, const Modern* args, View out, 
   if (args->ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D) {
     auto resource = get(args->hDrvResource);
     if (!owned(device, resource)) return;
-    UINT plane = 0;
-    if (resource->nativeFormat == DXGI_FORMAT_NV12) {
-      if (args->Format == DXGI_FORMAT_R8G8_UNORM || args->Format == DXGI_FORMAT_R8G8_UINT) plane = 1;
-      else if (args->Format != DXGI_FORMAT_R8_UNORM && args->Format != DXGI_FORMAT_R8_UINT) {
-        device->error(E_INVALIDARG); return;
-      }
+    if (!validViewPlane(resource->nativeFormat, args->Format, args->Tex2D.PlaneSlice)) {
+      device->error(E_INVALIDARG); return;
     }
-    if (args->Tex2D.PlaneSlice != plane) { device->error(E_INVALIDARG); return; }
   }
   Legacy view;
   std::memcpy(&view, args, sizeof(view));

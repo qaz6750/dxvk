@@ -64,11 +64,15 @@ BOOL APIENTRY flushContexts(D3D10DDI_HDEVICE h, UINT, UINT flags) {
 // The rendering device owns a separate Turnip context. Publishing a VidMM
 // surface orders its pixels; an exclusively private object needs a GPU fence.
 HRESULT finishTokenProducer(Device* device, Resource* resource, DXGI_DDI_HRESOURCE storage) {
-  if (auto shared = resource->shared)
+  if (!resource) {
+    const HRESULT hr = publishSharedSurfaces(device);
+    if (hr != S_OK) return hr;
+  } else if (auto shared = resource->shared) {
     return dxvk::umd::publishSharedSurface(device->backend.Get(), device->context.Get(),
       device->memory, *shared, device->sharedEpoch);
-  if (resource->present)
+  } else if (resource->present) {
     return publishPresentData(device, storage, false, [](auto&, const auto&) { return S_OK; });
+  }
   return dxvk::umd::flushRuntimeSubmission(device->context.Get(), true);
 }
 
@@ -92,7 +96,8 @@ void APIENTRY resourceToken(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE handle, HANDL
     };
     HRESULT hr = device->service->run([&]() -> HRESULT {
       if (!token) return E_INVALIDARG;
-      HRESULT result = captureAllocations(device, &storage, 1, participants, true);
+      // D3D11 fence waits and signals pass a token without a resource.
+      HRESULT result = captureAllocations(device, &storage, storage ? 1 : 0, participants, true);
       if (result != S_OK) return result;
       if constexpr (!Acquire) {
         result = finishTokenProducer(device, get(handle), storage);
@@ -115,7 +120,9 @@ void APIENTRY resourceToken(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE handle, HANDL
       if (hr == S_OK && !live()) hr = DXGI_ERROR_DEVICE_REMOVED;
       if (hr != S_OK) { device->error(FAILED(hr) ? hr : E_FAIL); return; }
       if constexpr (Acquire) {
-        if (auto shared = get(handle)->shared) {
+        if (!storage) {
+          openSharedEpoch(device);
+        } else if (auto shared = get(handle)->shared) {
           // Preserve damage from any reentrant local write.
           shared->state.refreshed = 0;
           shared->state.valid = {};

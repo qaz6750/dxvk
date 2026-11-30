@@ -88,8 +88,8 @@ struct SharedReadGuard {
 };
 
 // An ownership epoch is the boundary at which another process's writes may
-// become visible, and the granularity a read is memoized against. Flush and
-// Present open a new one; nothing else does.
+// become visible, and the granularity a read is memoized against. Flush, Present and
+// a device-wide fence acquire open a new epoch.
 inline uint64_t nextSharedEpoch(uint64_t epoch) { return epoch + 1; }
 
 // On a new epoch the previous owner's pixels must be fetched again. The

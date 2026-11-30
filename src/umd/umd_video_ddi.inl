@@ -179,6 +179,56 @@ void APIENTRY destroyDecoderView(D3D10DDI_HDEVICE h, D3D11_1DDI_HVIDEODECODEROUT
     retireRegisteredChild(device, *view, view->backend);
 }
 
+template<typename Sample>
+void clearDecoderRects(Device* device, const DecoderView& view, const FLOAT color[4], const RECT* rects, UINT count) {
+  // ClearView takes Y, Cb and Cr as unsigned sample values for these video
+  // formats. P010 stores each ten-bit sample in the high bits of a word.
+  const auto sample = [](float value) -> Sample {
+    constexpr UINT bits = sizeof(Sample) == 1 ? 8 : 10;
+    constexpr UINT max = (1u << bits) - 1;
+    const UINT clipped = value > 0.0f ? UINT(std::min(value, float(max))) : 0;
+    return Sample(clipped << (sizeof(Sample) * 8 - bits));
+  };
+  const Sample y = sample(color[0]), cb = sample(color[1]), cr = sample(color[2]);
+  const RECT full{0, 0, LONG(view.desc.Width), LONG(view.desc.Height)};
+  if (!count) { rects = &full; count = 1; }
+  const auto texture = view.backend;
+  const auto context = device->context;
+  std::vector<Sample> pixels;
+  for (UINT i = 0; i < count && !device->retired; ++i) {
+    const LONG left = std::max(0L, rects[i].left), top = std::max(0L, rects[i].top);
+    const LONG right = std::min(full.right, rects[i].right), bottom = std::min(full.bottom, rects[i].bottom);
+    if (left >= right || top >= bottom) continue;
+    // The runtime supplies rectangles aligned to complete 2x2 chroma blocks.
+    if ((left | top | right | bottom) & 1) continue;
+    const UINT width = UINT(right - left);
+    const size_t luma = size_t(width) * (bottom - top);
+    pixels.resize(luma + luma / 2);
+    std::fill_n(pixels.data(), luma, y);
+    for (size_t j = luma; j < pixels.size(); j += 2) {
+      pixels[j] = cb;
+      pixels[j + 1] = cr;
+    }
+    const D3D11_BOX box{UINT(left), UINT(top), 0, UINT(right), UINT(bottom), 1};
+    context->UpdateSubresource(texture.Get(), view.slice, &box, pixels.data(),
+      width * sizeof(Sample), UINT(pixels.size() * sizeof(Sample)));
+  }
+}
+
+void clearDecoderView(Device* device, void* handle, const FLOAT color[4], const RECT* rects, UINT count) {
+  const auto view = registeredChild(device, decoderViews, handle);
+  if (!view) return;
+  try {
+    if (view->desc.Format == DXGI_FORMAT_NV12)
+      clearDecoderRects<BYTE>(device, *view, color, rects, count);
+    else
+      clearDecoderRects<USHORT>(device, *view, color, rects, count);
+    if (!device->retired) device->error(device->backend->GetDeviceRemovedReason());
+  } catch (const std::bad_alloc&) {
+    if (!device->retired) device->error(E_OUTOFMEMORY);
+  }
+}
+
 template<typename Desc>
 HRESULT APIENTRY beginDecode(D3D10DDI_HDEVICE h, D3D11_1DDI_HDECODE key, const Desc* args) {
   auto device = get(h);

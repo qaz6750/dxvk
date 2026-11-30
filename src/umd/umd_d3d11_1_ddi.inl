@@ -44,6 +44,10 @@ void APIENTRY clearView1(D3D10DDI_HDEVICE h, D3D11DDI_HANDLETYPE type, void* han
     const FLOAT color[4], const RECT* rects, UINT count) {
   auto device = get(h);
   if (!handle || !color || (count && !rects)) { device->error(E_INVALIDARG); return; }
+  if (type == D3D11_1DDI_HT_VIDEODECODEROUTPUTVIEW) {
+    clearDecoderView(device, handle, color, rects, count);
+    return;
+  }
   const auto context = device->context1;
   ComPtr<ID3D11View> view;
   if (type == D3D10DDI_HT_RENDERTARGETVIEW) {

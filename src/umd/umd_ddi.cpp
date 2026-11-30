@@ -3137,9 +3137,11 @@ HRESULT publishPresentData(Device* device, DXGI_DDI_HRESOURCE storage, bool prim
 }
 
 HRESULT presentData(Device* device, DXGI_DDI_ARG_PRESENT* args) {
+  // DXGI can allow flexible refresh on a composed blit. PresentCb receives
+  // the original DXGI context and schedules the presentation.
   if (args->SrcSubResourceIndex || args->DstSubResourceIndex || !args->pDXGIContext
       || args->Flags.Blt == args->Flags.Flip || args->Flags.PreferRight || args->Flags.TemporaryMono
-      || args->Flags.AllowTearing || args->Flags.AllowFlexibleRefresh || args->Flags.Reserved) return E_INVALIDARG;
+      || args->Flags.AllowTearing || args->Flags.Reserved) return E_INVALIDARG;
   auto target = reinterpret_cast<Resource*>(args->hDstResource);
   std::shared_ptr<dxvk::umd::RuntimeAllocation> destination;
   std::shared_ptr<const char> reservation;

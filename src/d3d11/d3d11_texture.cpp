@@ -560,6 +560,12 @@ namespace dxvk {
   std::pair<D3D11_COMMON_TEXTURE_MAP_MODE, VkMemoryPropertyFlags> D3D11CommonTexture::DetermineMapMode(
     const D3D11Device*          device,
     const DxvkImageCreateInfo*  pImageInfo) const {
+    // DXVA writes and copies individual slices of a decoder output array.
+    // Per-subresource buffers also work on devices with single-layer YCbCr images.
+    if (m_desc.PreferMappedTransfer && m_desc.ArraySize > 1 && !m_desc.BindFlags && !m_desc.MiscFlags
+     && lookupFormatInfo(pImageInfo->format)->flags.test(DxvkFormatFlag::MultiPlane))
+      return { D3D11_COMMON_TEXTURE_MAP_MODE_STAGING, 0u };
+
     // The native UMD transfers single-sample color surfaces at ownership
     // boundaries. Check the typed views too before choosing linear storage.
     if (m_desc.PreferMappedTransfer && !device->GetOptions()->disableDirectImageMapping

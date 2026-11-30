@@ -13,8 +13,11 @@ constexpr bool resource11Flags(const D3D11DDIARG_CREATERESOURCE& native,
     | D3D10_DDI_RESOURCE_MISC_SHARED | D3D11_DDI_RESOURCE_MISC_DRAWINDIRECT_ARGS
     | D3D11_DDI_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS
     | D3D11_DDI_RESOURCE_MISC_BUFFER_STRUCTURED | D3D11_DDI_RESOURCE_MISC_RESOURCE_CLAMP;
-  constexpr UINT bind = D3D10_DDI_BIND_PIPELINE_MASK | D3D10_DDI_BIND_PRESENT
+  UINT bind = D3D10_DDI_BIND_PIPELINE_MASK | D3D10_DDI_BIND_PRESENT
     | D3D11_DDI_BIND_UNORDERED_ACCESS | D3D11_DDI_BIND_DECODER;
+  // Media Foundation also marks decoder output textures as encoder inputs.
+  if (native.ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D && (native.BindFlags & D3D11_DDI_BIND_DECODER))
+    bind |= D3D11_DDI_BIND_VIDEO_ENCODER;
   if ((resourceMiscFlags(native) & ~known) || (native.BindFlags & ~bind)
       || (native.MapFlags & ~D3D10_DDI_CPU_ACCESS_MASK)) return false;
   misc = 0;

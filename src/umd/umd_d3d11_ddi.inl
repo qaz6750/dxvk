@@ -19,7 +19,7 @@ HRESULT createResourceData11(Device* device, const D3D11DDIARG_CREATERESOURCE* a
       resource->decoderBuffer = args->DecoderBufferType;
     } else if (args->ResourceDimension != D3D10DDIRESOURCE_TEXTURE2D
         || !(device->video.profiles & formatProfiles(args->Format)) || args->Usage != D3D10_DDI_USAGE_DEFAULT || args->MapFlags
-        || (args->BindFlags & ~(D3D11_DDI_BIND_DECODER | D3D10_DDI_BIND_SHADER_RESOURCE))
+        || (args->BindFlags & ~(D3D11_DDI_BIND_DECODER | D3D11_DDI_BIND_VIDEO_ENCODER | D3D10_DDI_BIND_SHADER_RESOURCE))
         || ((args->pMipInfoList[0].TexelWidth | args->pMipInfoList[0].TexelHeight) & 1)) return E_INVALIDARG;
   }
   UINT misc = 0, bindings = 0;
@@ -88,7 +88,11 @@ HRESULT createResourceData11(Device* device, const D3D11DDIARG_CREATERESOURCE* a
       D3D11_TEXTURE2D_DESC desc = {shape.TexelWidth, shape.TexelHeight, args->MipLevels,
         args->ArraySize, args->Format, args->SampleDesc, usage, bindings, cpu, misc};
       ComPtr<ID3D11Texture2D> texture;
-      hr = device->backend->CreateTexture2D(&desc, data, &texture); resource->backend = texture;
+      if ((args->BindFlags & D3D11_DDI_BIND_DECODER) && !bindings && desc.ArraySize > 1)
+        hr = dxvk::umd::createSharedTexture(device->backend.Get(), desc, data, &texture);
+      else
+        hr = device->backend->CreateTexture2D(&desc, data, &texture);
+      resource->backend = texture;
     } else if (args->ResourceDimension == D3D10DDIRESOURCE_TEXTURE3D) {
       ComPtr<ID3D11Texture3D> texture;
       hr = device->backend->CreateTexture3D(&volume, data, &texture); resource->backend = texture;

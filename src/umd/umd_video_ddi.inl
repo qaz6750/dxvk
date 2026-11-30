@@ -126,7 +126,10 @@ HRESULT APIENTRY createDecoder(D3D10DDI_HDEVICE h, const D3D11_1DDIARG_CREATEVID
     return E_INVALIDARG;
   const auto p = decodeDesc(d, &args->Desc);
   if (!p) return DXGI_ERROR_UNSUPPORTED;
-  const auto config = nativeDecodeConfig(*p);
+  auto config = nativeDecodeConfig(*p);
+  // The client sizes its output surface pool for the stream. Venus manages
+  // reference pictures separately using the per-picture DXVA parameters.
+  config.ConfigMinRenderTargetBuffCount = args->Config.ConfigMinRenderTargetBuffCount;
   if (std::memcmp(&args->Config, &config, sizeof(config))) return DXGI_ERROR_UNSUPPORTED;
   auto reservation = decoders.begin(handle.pDrvPrivate, d->service);
   if (!reservation) return E_INVALIDARG;

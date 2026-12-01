@@ -127,6 +127,7 @@ static HRESULT openAdapter(D3D10DDIARG_OPENADAPTER* args, Table* output) {
     identity->luid = luid;
     identity->runtimeAdapter = args->hRTAdapter.handle;
     identity->videoProfiles = videoProfiles;
+    identity->copyNode = (features & QCDX_COPY_NODE_MASK) >> QCDX_COPY_NODE_SHIFT;
     identity->gpuPublish = (features & QCDX_CAP_GPU_PUBLISH) != 0;
     identity->scanoutGamma = (features & QCDX_CAP_SCANOUT_GAMMA) != 0;
     std::lock_guard lock(adaptersMutex);

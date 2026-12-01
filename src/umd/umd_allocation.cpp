@@ -115,14 +115,16 @@ void RuntimeAllocation::swapIdentity(RuntimeAllocation& other) {
   // The runtime rotates its resource-to-allocation associations at return.
 }
 void RuntimeMemory::initialize(HANDLE rtDevice, const D3DDDI_DEVICECALLBACKS& cb,
-                               const DXGI_DDI_BASE_CALLBACKS* dxgiCallbacks, bool allowPublish, bool syncTokens) {
+                               const DXGI_DDI_BASE_CALLBACKS* dxgiCallbacks, bool allowPublish, bool syncTokens,
+                               UINT copyNodeOrdinal) {
   if (!tracing) {
     retainProvider();
     tracing = true;
   }
   device = rtDevice;
   dxgi = dxgiCallbacks;
-  if (allowPublish) {
+  copyNode = copyNodeOrdinal;
+  if (allowPublish || copyNode) {
     callbacks.pfnRenderCb = cb.pfnRenderCb;
     callbacks.pfnSignalSynchronizationObject2Cb = cb.pfnSignalSynchronizationObject2Cb;
     gpuPublish = cb.pfnRenderCb && cb.pfnSignalSynchronizationObject2Cb;
@@ -403,7 +405,7 @@ HRESULT RuntimeMemory::publishGpu(RuntimeAllocation& out, ID3D11DeviceContext* c
   copying = binding->publishing = true;
   const auto destination = binding->handle;
   const auto live = [&] { return available() && binding->owner == this && binding->handle == destination; };
-  HRESULT hr = ensureContext(live);
+  HRESULT hr = copyNode ? createContext(live, copyContext, pendingCopy, copyNode, &copyBuffers) : ensureContext(live);
   if (!live()) return DXGI_ERROR_DEVICE_REMOVED;
   if (hr != S_OK) return unsupportedCopy(hr) ? S_FALSE : hr;
   if (!copyBuffers.pNewCommandBuffer || copyBuffers.NewCommandBufferSize < sizeof(qcdx_region_command) ||
@@ -447,7 +449,7 @@ HRESULT RuntimeMemory::publishGpu(RuntimeAllocation& out, ID3D11DeviceContext* c
   list[1].hAllocation = destination;
   list[1].WriteOperation = TRUE;
   D3DDDICB_RENDER render = {};
-  render.hContext = context;
+  render.hContext = copyNode ? copyContext : context;
   render.NumAllocations = 2;
   render.CommandLength = sizeof(command);
   hr = callbacks.pfnRenderCb(device, &render);
@@ -463,7 +465,7 @@ HRESULT RuntimeMemory::publishGpu(RuntimeAllocation& out, ID3D11DeviceContext* c
   if (hr != S_OK) return FAILED(hr) ? hr : E_FAIL;
 
   D3DDDICB_SIGNALSYNCHRONIZATIONOBJECT2 signal = {};
-  signal.hContext = context;
+  signal.hContext = render.hContext;
   signal.Flags.EnqueueCpuEvent = TRUE;
   signal.CpuEventHandle = copyEvent;
   hr = callbacks.pfnSignalSynchronizationObject2Cb(device, &signal);
@@ -507,13 +509,17 @@ HRESULT RuntimeMemory::setDisplayMode(RuntimeAllocation& out, const Live& live) 
   return callbacks.pfnSetDisplayModeCb(device, &mode);
 }
 HRESULT RuntimeMemory::ensureContext(const Live& live, bool acquiring) {
+  return acquiring ? createContext(live, acquireContext, pendingAcquire, 0, nullptr)
+                   : createContext(live, context, pendingContext, 0, copyNode ? nullptr : &copyBuffers);
+}
+HRESULT RuntimeMemory::createContext(const Live& live, HANDLE& selected, D3DDDICB_CREATECONTEXT*& pending,
+                                     UINT node, D3DDDICB_RENDER* buffers) {
   if (!available() || !live()) return DXGI_ERROR_DEVICE_REMOVED;
-  auto& selected = acquiring ? acquireContext : context;
-  auto& pending = acquiring ? pendingAcquire : pendingContext;
   if (!selected) {
     if (!callbacks.pfnCreateContextCb || !callbacks.pfnDestroyContextCb) return DXGI_ERROR_UNSUPPORTED;
     if (pending) return DXGI_ERROR_WAS_STILL_DRAWING;
     D3DDDICB_CREATECONTEXT create = {};
+    create.NodeOrdinal = node;
     create.EngineAffinity = 1;
     pending = &create;
     auto hr = callbacks.pfnCreateContextCb(device, &create);
@@ -521,11 +527,11 @@ HRESULT RuntimeMemory::ensureContext(const Live& live, bool acquiring) {
     if (!available()) return DXGI_ERROR_DEVICE_REMOVED;
     if (hr != S_OK || !create.hContext) return FAILED(hr) ? hr : E_FAIL;
     selected = create.hContext;
-    if (!acquiring) {
-      copyBuffers.pNewCommandBuffer = create.pCommandBuffer;
-      copyBuffers.NewCommandBufferSize = create.CommandBufferSize;
-      copyBuffers.pNewAllocationList = create.pAllocationList;
-      copyBuffers.NewAllocationListSize = create.AllocationListSize;
+    if (buffers) {
+      buffers->pNewCommandBuffer = create.pCommandBuffer;
+      buffers->NewCommandBufferSize = create.CommandBufferSize;
+      buffers->pNewAllocationList = create.pAllocationList;
+      buffers->NewAllocationListSize = create.AllocationListSize;
     }
     if (!live()) return DXGI_ERROR_DEVICE_REMOVED;
   }
@@ -650,7 +656,9 @@ HRESULT RuntimeMemory::closeDeviceAllocations() {
     context = request->hContext;
   if (auto request = std::exchange(pendingAcquire, nullptr))
     acquireContext = request->hContext;
-  for (auto queue : {std::exchange(context, nullptr), std::exchange(acquireContext, nullptr)}) {
+  if (auto request = std::exchange(pendingCopy, nullptr))
+    copyContext = request->hContext;
+  for (auto queue : {std::exchange(context, nullptr), std::exchange(acquireContext, nullptr), std::exchange(copyContext, nullptr)}) {
     if (queue) {
       D3DDDICB_DESTROYCONTEXT destroy = {};
       destroy.hContext = queue;

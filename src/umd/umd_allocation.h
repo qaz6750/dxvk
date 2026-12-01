@@ -68,7 +68,8 @@ public:
   ~RuntimeMemory();
   using Live = std::function<bool()>;
   void initialize(HANDLE device, const D3DDDI_DEVICECALLBACKS& callbacks,
-                  const DXGI_DDI_BASE_CALLBACKS* dxgi, bool gpuPublish = false, bool syncTokens = false);
+                  const DXGI_DDI_BASE_CALLBACKS* dxgi, bool gpuPublish = false, bool syncTokens = false,
+                  UINT copyNodeOrdinal = 0);
   bool available() const { return device && !closing && (dxgi ? dxgi->pfnPresentCb != nullptr : callbacks.pfnPresentCb != nullptr); }
   bool primaryAvailable() const { return available() && callbacks.pfnSetDisplayModeCb; }
   HRESULT allocate(RuntimeAllocation& out, HANDLE resource, UINT width, UINT height,
@@ -94,6 +95,8 @@ public:
   HRESULT closeDeviceAllocations();
 private:
   friend class RuntimeAllocation;
+  HRESULT createContext(const Live& live, HANDLE& selected, D3DDDICB_CREATECONTEXT*& pending,
+                        UINT node, D3DDDICB_RENDER* buffers);
   HRESULT ensureContext(const Live& live, bool acquiring = false);
   template<typename GetPixels>
   HRESULT transfer(RuntimeAllocation& out, bool publish, SurfaceTransfer region, SharedReadGuard guard, GetPixels getPixels,
@@ -103,6 +106,9 @@ private:
   HRESULT dropPublishSource(VidmmSurface& binding);
   HRESULT release(const std::shared_ptr<VidmmSurface>& surface);
   HANDLE device = nullptr, context = nullptr, acquireContext = nullptr, copyEvent = nullptr;
+  UINT copyNode = 0;
+  HANDLE copyContext = nullptr;
+  D3DDDICB_CREATECONTEXT* pendingCopy = nullptr;
   D3DDDICB_RENDER copyBuffers = {};
   bool gpuPublish = false, copying = false;
   D3DDDI_DEVICECALLBACKS callbacks = {};

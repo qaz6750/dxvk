@@ -3480,7 +3480,8 @@ HRESULT createDdiDevice(const dxvk::umd::AdapterIdentity& adapter, D3D10DDIARG_C
         cb->pfnCreateContextCb, cb->pfnDestroyContextCb, cb->pfnRenderCb, adapter.videoProfiles};
   }
   device->memory.initialize(native->hRTDevice.handle, *native->pKTCallbacks,
-    native->DXGIBaseDDI.pDXGIBaseCallbacks, adapter.gpuPublish, native->Interface >= D3DWDDM2_1_DDI_INTERFACE_VERSION);
+    native->DXGIBaseDDI.pDXGIBaseCallbacks, adapter.gpuPublish, native->Interface >= D3DWDDM2_1_DDI_INTERFACE_VERSION,
+    adapter.copyNode);
 
   const HRESULT hr = device->service->run([&] {
     const bool disableExtraThreads = native->Flags & D3D10DDI_CREATEDEVICE_FLAG_DISABLE_EXTRA_THREAD_CREATION;

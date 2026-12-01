@@ -20,6 +20,7 @@ namespace dxvk {
     friend class D3D11DXGIKeyedMutex;
   public:
     HRESULT IsStagingResourceBusy(ID3D11Resource* resource, BOOL* busy);
+    void QueueRuntimeWait(std::function<bool()> wait);
     HRESULT FlushRuntimeSubmission(bool waitForCompletion = false);
     HRESULT GetSharedImageMapping(ID3D11Texture2D* texture, bool read,
                                   D3D11_MAPPED_SUBRESOURCE* mapping);

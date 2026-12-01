@@ -140,6 +140,8 @@ void RuntimeMemory::initialize(HANDLE rtDevice, const D3DDDI_DEVICECALLBACKS& cb
   callbacks.pfnOfferAllocationsCb = cb.pfnOfferAllocationsCb;
   callbacks.pfnReclaimAllocationsCb = cb.pfnReclaimAllocationsCb;
   if (syncTokens) {
+    if (HANDLE cancel = CreateEventW(nullptr, TRUE, FALSE, nullptr))
+      cancelEvent.reset(cancel, CloseHandle);
     callbacks.pfnOfferAllocations2Cb = cb.pfnOfferAllocations2Cb;
     callbacks.pfnReclaimAllocations3Cb = cb.pfnReclaimAllocations3Cb;
     callbacks.pfnCreatePagingQueueCb = cb.pfnCreatePagingQueueCb;
@@ -270,6 +272,8 @@ HRESULT RuntimeMemory::transfer(RuntimeAllocation& out, bool publish, SurfaceTra
   if (binding->locked || binding->pendingLock) return DXGI_ERROR_WAS_STILL_DRAWING;
   region.bounds = out.clip(region.bounds);
   if (region.keep.contains(region.bounds)) return S_OK;
+  const HRESULT ready = waitForAcquire();
+  if (ready != S_OK) return ready;
   D3DDDICB_LOCK2 map = {};
   map.hAllocation = binding->handle;
   binding->pendingLock = &map;
@@ -291,6 +295,9 @@ HRESULT RuntimeMemory::transfer(RuntimeAllocation& out, bool publish, SurfaceTra
   }
   hr = (map.pData && hr == S_OK) ? getPixels(pixels) : E_FAIL;
   trace.ready = trace.stamp();
+  // Lock2 and the mapping callback can acquire another token. Release
+  // the VidMm lock before retrying a transfer that would have to wait.
+  if (hr == S_OK) hr = waitForAcquire(0);
   if (binding->owner != this) return trace.finish(map.hAllocation, publish, DXGI_ERROR_DEVICE_REMOVED);
   if (hr == S_OK && (!guard.current() || (published && !published->current())))
     hr = DXGI_ERROR_WAS_STILL_DRAWING;
@@ -396,6 +403,8 @@ HRESULT RuntimeMemory::publishGpu(RuntimeAllocation& out, ID3D11DeviceContext* c
   auto binding = out.surface;
   const auto layout = binding->layout;
   if (area.empty()) return S_OK;
+  const HRESULT ready = waitForAcquire();
+  if (ready != S_OK) return ready;
   if ((layout.pitch & 31) || binding->locked || binding->pendingLock) return S_FALSE;
   struct CopyScope {
     bool& deviceBusy;
@@ -437,6 +446,8 @@ HRESULT RuntimeMemory::publishGpu(RuntimeAllocation& out, ID3D11DeviceContext* c
     if (hr != S_OK) return hr;
     if (binding->publishAddress != pixels.pData || binding->publishPitch != pixels.RowPitch) return S_FALSE;
   }
+  hr = waitForAcquire();
+  if (hr != S_OK) return hr;
   qcdx_region_command command = {};
   command.header.magic = QCDX_ESC_MAGIC;
   command.header.operation = QCDX_RENDER_COPY_REGION;
@@ -549,6 +560,8 @@ HRESULT RuntimeMemory::present(RuntimeAllocation& source, const DXGI_DDI_ARG_PRE
                               const Live& live, D3DKMT_HANDLE destination) {
   HRESULT hr = ensureContext(live);
   if (FAILED(hr)) return hr;
+  hr = waitForAcquire();
+  if (hr != S_OK) return hr;
   DXGIDDICB_PRESENT present = {};
   present.hSrcAllocation = source.handle();
   present.hDstAllocation = destination;
@@ -613,6 +626,43 @@ HRESULT RuntimeMemory::reclaim(D3DDDICB_RECLAIMALLOCATIONS3& request) {
   wait.ObjectHandleArray = &sync;
   wait.FenceValueArray = &request.PagingFenceValue;
   return callbacks.pfnWaitForSynchronizationObjectFromCpuCb(device, &wait);
+}
+
+static HRESULT waitForFenceEvents(HANDLE ready, HANDLE cancel, DWORD timeout) {
+  const HANDLE handles[] = {ready, cancel};
+  const DWORD result = WaitForMultipleObjects(2, handles, FALSE, timeout);
+  if (result == WAIT_OBJECT_0) return S_OK;
+  if (result == WAIT_TIMEOUT) return DXGI_ERROR_WAS_STILL_DRAWING;
+  return result == WAIT_FAILED ? HRESULT_FROM_WIN32(GetLastError()) : DXGI_ERROR_DEVICE_REMOVED;
+}
+
+void RuntimeMemory::cancelFenceWaits() {
+  if (cancelEvent) SetEvent(cancelEvent.get());
+}
+
+HRESULT RuntimeMemory::waitForAcquire(DWORD timeout) {
+  HRESULT hr = S_OK;
+  auto first = pendingFences.begin();
+  while (first != pendingFences.end()) {
+    hr = waitForFenceEvents(first->get(), cancelEvent.get(), timeout);
+    if (hr != S_OK) break;
+    ++first;
+  }
+  pendingFences.erase(pendingFences.begin(), first);
+  return hr;
+}
+
+HRESULT RuntimeMemory::queueAcquire(ID3D11DeviceContext* ctx, std::shared_ptr<void> event) {
+  if (!cancelEvent) return E_OUTOFMEMORY;
+  // Runtime callbacks may reenter before the outer acquire returns.
+  const HRESULT previous = waitForAcquire(0);
+  if (previous != S_OK && previous != DXGI_ERROR_WAS_STILL_DRAWING) return previous;
+  const HRESULT ready = waitForFenceEvents(event.get(), cancelEvent.get(), 0);
+  if (ready != DXGI_ERROR_WAS_STILL_DRAWING) return ready;
+  pendingFences.push_back(event);
+  return queueRuntimeWait(ctx, [event = std::move(event), cancel = cancelEvent] {
+    return waitForFenceEvents(event.get(), cancel.get(), INFINITE) == S_OK;
+  });
 }
 
 HRESULT RuntimeMemory::syncToken(HANDLE token, HANDLE acquiredEvent, const Live& live) {

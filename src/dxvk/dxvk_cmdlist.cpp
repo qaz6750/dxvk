@@ -479,6 +479,7 @@ namespace dxvk {
 
     m_pipelines.clear();
 
+    m_submissionWait = {};
     m_waitSemaphores.clear();
     m_signalSemaphores.clear();
 

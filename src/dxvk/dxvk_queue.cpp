@@ -205,6 +205,15 @@ namespace dxvk {
     // Submit command buffer to device. Don't submit anything after
     // device loss so that drivers get a chance to recover
     VkResult status = m_lastError;
+    if (status == VK_SUCCESS && entry.submit.cmdList && !entry.submit.cmdList->submissionReady()) {
+      // Teardown cancelled this list. Retire earlier GPU work before the
+      // device-lost path starts releasing its resources without a GPU wait.
+      lockDeviceQueue();
+      auto vk = m_device->vkd();
+      vk->vkDeviceWaitIdle(vk->device());
+      unlockDeviceQueue();
+      status = VK_ERROR_DEVICE_LOST;
+    }
 
     if (status != VK_ERROR_DEVICE_LOST) {
       std::lock_guard<dxvk::mutex> lock(m_mutexQueue);

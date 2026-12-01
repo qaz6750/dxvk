@@ -408,6 +408,16 @@ namespace dxvk {
     return S_OK;
   }
 
+  void D3D11ImmediateContext::QueueRuntimeWait(std::function<bool()> wait) {
+    D3D10DeviceLock lock = LockContext();
+    m_parent->FlushInitCommands();
+    ExecuteFlush(GpuFlushType::ExplicitFlush, nullptr, false);
+    EmitCs([wait = std::move(wait)] (DxvkContext* ctx) mutable {
+      ctx->setSubmissionWait(std::move(wait));
+    });
+  }
+
+
   HRESULT D3D11ImmediateContext::FlushRuntimeSubmission(bool waitForCompletion) {
     D3D10DeviceLock lock = LockContext();
     m_parent->FlushInitCommands();

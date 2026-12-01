@@ -38,6 +38,14 @@ HRESULT getAttachmentFormatSupport(ID3D11Device* device, DXGI_FORMAT format,
   return static_cast<D3D11Device*>(device)->GetFormatSupportFlags(format, support, nullptr, sampleCounts);
 }
 
+HRESULT queueRuntimeWait(ID3D11DeviceContext* context, std::function<bool()> wait) noexcept {
+  try {
+    static_cast<D3D11ImmediateContext*>(context)->QueueRuntimeWait(std::move(wait));
+    return S_OK;
+  } catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
+    catch (...) { return DXGI_ERROR_DEVICE_REMOVED; }
+}
+
 HRESULT flushRuntimeSubmission(ID3D11DeviceContext* context, bool waitForCompletion) noexcept {
   try { return static_cast<D3D11ImmediateContext*>(context)->FlushRuntimeSubmission(waitForCompletion); }
   catch (...) { return DXGI_ERROR_DEVICE_REMOVED; }

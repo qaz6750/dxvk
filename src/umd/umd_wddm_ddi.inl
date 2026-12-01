@@ -83,10 +83,11 @@ void APIENTRY resourceToken(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE handle, HANDL
   auto device = operation.owner.get();
   dxvk::umd::RuntimeService::Scope scope(device->service.get());
   try {
-    std::unique_ptr<void, decltype(&CloseHandle)> event(nullptr, CloseHandle);
+    std::shared_ptr<void> event;
     if constexpr (Acquire) {
-      event.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
-      if (!event) { device->error(HRESULT_FROM_WIN32(GetLastError())); return; }
+      const HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+      if (!ready) { device->error(HRESULT_FROM_WIN32(GetLastError())); return; }
+      event.reset(ready, CloseHandle);
     }
     const auto storage = reinterpret_cast<DXGI_DDI_HRESOURCE>(handle.pDrvPrivate);
     std::vector<AllocationParticipant> participants;
@@ -100,15 +101,26 @@ void APIENTRY resourceToken(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE handle, HANDL
       HRESULT result = captureAllocations(device, &storage, storage ? 1 : 0, participants, true);
       if (result != S_OK) return result;
       if constexpr (!Acquire) {
+        result = device->memory.waitForAcquire();
+        if (result != S_OK) return result;
         result = finishTokenProducer(device, get(handle), storage);
         if (result != S_OK) return result;
         if (!live()) return DXGI_ERROR_DEVICE_REMOVED;
       }
-      return device->memory.syncToken(token, event.get(), live);
+      result = device->memory.syncToken(token, event.get(), live);
+      if constexpr (Acquire) {
+        if (result == S_OK && !live()) return DXGI_ERROR_DEVICE_REMOVED;
+        if (result == S_OK && !storage) {
+          result = device->memory.queueAcquire(device->context.Get(), event);
+          if (result == S_OK) openSharedEpoch(device);
+        }
+      }
+      return result;
     });
     if constexpr (Acquire) {
       // Another DDI thread may be the producer. Keep the device's service
       // available while the acquire context waits for its release.
+      if (!storage && hr == S_OK) return;
       if (hr == S_OK) {
         const auto wait = WaitForSingleObject(event.get(), 5000);
         hr = wait == WAIT_OBJECT_0 ? S_OK : wait == WAIT_TIMEOUT
@@ -120,9 +132,7 @@ void APIENTRY resourceToken(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE handle, HANDL
       if (hr == S_OK && !live()) hr = DXGI_ERROR_DEVICE_REMOVED;
       if (hr != S_OK) { device->error(FAILED(hr) ? hr : E_FAIL); return; }
       if constexpr (Acquire) {
-        if (!storage) {
-          openSharedEpoch(device);
-        } else if (auto shared = get(handle)->shared) {
+        if (auto shared = get(handle)->shared) {
           // Preserve damage from any reentrant local write.
           shared->state.refreshed = 0;
           shared->state.valid = {};

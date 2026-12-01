@@ -6,6 +6,7 @@
 #include <functional>
 #include <memory>
 #include <list>
+#include <vector>
 
 namespace dxvk::umd {
 class RuntimeMemory;
@@ -90,6 +91,9 @@ public:
   HRESULT reclaim(const D3DDDICB_RECLAIMALLOCATIONS& request);
   HRESULT offer(const D3DDDICB_OFFERALLOCATIONS2& request);
   HRESULT reclaim(D3DDDICB_RECLAIMALLOCATIONS3& request);
+  void cancelFenceWaits();
+  HRESULT waitForAcquire(DWORD timeout = INFINITE);
+  HRESULT queueAcquire(ID3D11DeviceContext* context, std::shared_ptr<void> event);
   HRESULT syncToken(HANDLE token, HANDLE acquiredEvent, const Live& live);
   HRESULT setPriority(D3DKMT_HANDLE allocation, UINT priority, const Live& live);
   HRESULT closeDeviceAllocations();
@@ -106,6 +110,8 @@ private:
   HRESULT dropPublishSource(VidmmSurface& binding);
   HRESULT release(const std::shared_ptr<VidmmSurface>& surface);
   HANDLE device = nullptr, context = nullptr, acquireContext = nullptr, copyEvent = nullptr;
+  std::shared_ptr<void> cancelEvent;
+  std::vector<std::shared_ptr<void>> pendingFences;
   UINT copyNode = 0;
   HANDLE copyContext = nullptr;
   D3DDDICB_CREATECONTEXT* pendingCopy = nullptr;

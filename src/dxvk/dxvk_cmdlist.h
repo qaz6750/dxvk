@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <limits>
 
 #include "dxvk_bind_mask.h"
@@ -390,6 +391,14 @@ namespace dxvk {
     void notifyObjects() {
       m_objectTracker.clear();
       m_signalTracker.notify();
+    }
+
+    bool submissionReady() const {
+      return !m_submissionWait || m_submissionWait();
+    }
+
+    void setSubmissionWait(std::function<bool()> wait) {
+      m_submissionWait = std::move(wait);
     }
 
     /**
@@ -1371,6 +1380,7 @@ namespace dxvk {
 
     DxvkCommandSubmission     m_commandSubmission;
 
+    std::function<bool()> m_submissionWait;
     small_vector<DxvkFenceValuePair, 4> m_waitSemaphores;
     small_vector<DxvkFenceValuePair, 4> m_signalSemaphores;
 

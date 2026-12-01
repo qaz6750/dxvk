@@ -127,6 +127,7 @@ struct Device {
   HRESULT close() noexcept {
     if (closing) return S_OK;
     closing = true;
+    memory.cancelFenceWaits();
     dxvk::umd::RuntimeService::Scope scope(service.get());
     HRESULT result = S_OK;
     try {

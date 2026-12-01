@@ -331,6 +331,8 @@ HRESULT finishDecode(Device* device, VideoDecoder& decoder) {
   const UINT width = decoder.desc.width, height = decoder.desc.height;
   const UINT pitch = width * dxvk::umd::planar420SampleBytes(decoder.profile->format);
   DxvkVideoReport report{};
+  const HRESULT ready = device->memory.waitForAcquire();
+  if (ready != S_OK) return ready;
   HRESULT hr = decoder.frame.decode(decoder.context, *decoder.profile, decoder.desc, report);
   if (hr != S_OK || decoder.retired || device->retired) return FAILED(hr) ? hr : DXGI_ERROR_DEVICE_REMOVED;
   const auto& pixels = decoder.frame.pixels;

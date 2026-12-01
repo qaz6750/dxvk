@@ -1250,6 +1250,10 @@ namespace dxvk {
      */
     void waitFence(const Rc<DxvkFence>& fence, uint64_t value);
 
+    void setSubmissionWait(std::function<bool()> wait) {
+      m_cmd->setSubmissionWait(std::move(wait));
+    }
+
     /**
      * \brief Signals fence
      *

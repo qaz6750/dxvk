@@ -1,6 +1,7 @@
 #pragma once
 
 #include <d3d11.h>
+#include <functional>
 
 
 // This header intentionally does not include DXVK's private KMT definitions:
@@ -24,6 +25,7 @@ HRESULT getAttachmentFormatSupport(ID3D11Device* device, DXGI_FORMAT format,
 // The context and resource must belong to the embedded backend above.
 HRESULT isStagingResourceBusy(ID3D11DeviceContext* context,
                              ID3D11Resource* resource, BOOL* busy) noexcept;
+HRESULT queueRuntimeWait(ID3D11DeviceContext* context, std::function<bool()> wait) noexcept;
 // A private producer must also retire on the GPU before releasing a sync token.
 HRESULT flushRuntimeSubmission(ID3D11DeviceContext* context, bool waitForCompletion = false) noexcept;
 }

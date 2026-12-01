@@ -124,7 +124,7 @@ void RuntimeMemory::initialize(HANDLE rtDevice, const D3DDDI_DEVICECALLBACKS& cb
   device = rtDevice;
   dxgi = dxgiCallbacks;
   copyNode = copyNodeOrdinal;
-  if (allowPublish || copyNode) {
+  if (allowPublish) {
     callbacks.pfnRenderCb = cb.pfnRenderCb;
     callbacks.pfnSignalSynchronizationObject2Cb = cb.pfnSignalSynchronizationObject2Cb;
     gpuPublish = cb.pfnRenderCb && cb.pfnSignalSynchronizationObject2Cb;

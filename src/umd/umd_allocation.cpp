@@ -26,6 +26,75 @@ void releaseProvider() {
   ReleaseSRWLockExclusive(&providerLock);
 }
 
+#if defined(__clang__) && (defined(_M_IX86) || defined(_M_X64) || defined(_M_ARM64) || defined(_M_ARM64EC))
+using CopyBlock = unsigned char __attribute__((vector_size(32), aligned(16), may_alias));
+#if (defined(_M_IX86) || defined(_M_X64)) && !defined(_M_ARM64EC)
+__attribute__((target("sse4.1")))
+#endif
+void copyWriteCombined(void* destination, const void* source, size_t bytes) {
+  auto dst = static_cast<unsigned char*>(destination);
+  auto src = static_cast<const unsigned char*>(source);
+  const size_t prefix = std::min(bytes, (16 - (reinterpret_cast<uintptr_t>(src) & 15)) & 15);
+  std::memcpy(dst, src, prefix);
+  dst += prefix;
+  src += prefix;
+  bytes -= prefix;
+  while (bytes >= 64) {
+    const auto first = __builtin_nontemporal_load(reinterpret_cast<const CopyBlock*>(src));
+    const auto second = __builtin_nontemporal_load(reinterpret_cast<const CopyBlock*>(src + 32));
+    std::memcpy(dst, &first, sizeof(first));
+    std::memcpy(dst + 32, &second, sizeof(second));
+    dst += 64;
+    src += 64;
+    bytes -= 64;
+  }
+  std::memcpy(dst, src, bytes);
+}
+
+bool isWriteCombined(const void* source, size_t bytes) {
+#if (defined(_M_IX86) || defined(_M_X64)) && !defined(_M_ARM64EC)
+  static const bool supported = IsProcessorFeaturePresent(PF_SSE4_1_INSTRUCTIONS_AVAILABLE);
+  if (!supported) return false;
+#endif
+  auto address = reinterpret_cast<uintptr_t>(source);
+  if (bytes > UINTPTR_MAX - address) return false;
+  const auto end = address + bytes;
+  while (address < end) {
+    MEMORY_BASIC_INFORMATION mapping = {};
+    if (!VirtualQuery(reinterpret_cast<const void*>(address), &mapping, sizeof(mapping))
+        || mapping.State != MEM_COMMIT || !(mapping.Protect & PAGE_WRITECOMBINE)) return false;
+    const auto base = reinterpret_cast<uintptr_t>(mapping.BaseAddress);
+    if (mapping.RegionSize > UINTPTR_MAX - base) return false;
+    const auto next = base + mapping.RegionSize;
+    if (next <= address) return false;
+    address = next;
+  }
+  return true;
+}
+#else
+void copyWriteCombined(void* destination, const void* source, size_t bytes) {
+  std::memcpy(destination, source, bytes);
+}
+bool isWriteCombined(const void*, size_t) { return false; }
+#endif
+
+void copyMappedRect(void* destination, size_t dstPitch, const void* source, size_t srcPitch,
+                    uint32_t pixelSize, SurfaceRect area, bool streaming) {
+  if (!streaming) {
+    copySurfaceRect(destination, dstPitch, source, srcPitch, pixelSize, area);
+    return;
+  }
+  auto dst = static_cast<unsigned char*>(destination) + size_t(area.top) * dstPitch + size_t(area.left) * pixelSize;
+  auto src = static_cast<const unsigned char*>(source) + size_t(area.top) * srcPitch + size_t(area.left) * pixelSize;
+  const size_t bytes = size_t(area.right - area.left) * pixelSize;
+  if (srcPitch == bytes && dstPitch == bytes) {
+    copyWriteCombined(dst, src, bytes * (area.bottom - area.top));
+  } else {
+    for (uint32_t y = 0; y < area.bottom - area.top; ++y)
+      copyWriteCombined(dst + size_t(y) * dstPitch, src + size_t(y) * srcPitch, bytes);
+  }
+}
+
 struct TransferTrace {
   bool enabled = TraceLoggingProviderEnabled(presentProvider, TRACE_LEVEL_INFORMATION, 1);
   uint64_t stamp() const {
@@ -36,6 +105,7 @@ struct TransferTrace {
   }
 
   uint64_t start = stamp(), locked = 0, ready = 0, copied = 0, bytes = 0;
+  bool streaming = false;
   HRESULT finish(D3DKMT_HANDLE allocation, bool publish, HRESULT hr) const {
     if (enabled) {
       const uint64_t end = stamp();
@@ -46,7 +116,8 @@ struct TransferTrace {
           TraceLoggingUInt64(ready ? ready - locked : 0, "ReadyTicks"),
           TraceLoggingUInt64(copied ? copied - ready : 0, "CopyTicks"),
           TraceLoggingUInt64(copied ? end - copied : 0, "UnlockTicks"),
-          TraceLoggingUInt64(bytes, "Bytes"), TraceLoggingHResult(hr, "Status"));
+          TraceLoggingUInt64(bytes, "Bytes"), TraceLoggingBoolean(streaming, "StreamingRead"),
+          TraceLoggingHResult(hr, "Status"));
     }
     return hr;
   }
@@ -305,22 +376,31 @@ HRESULT RuntimeMemory::transfer(RuntimeAllocation& out, bool publish, SurfaceTra
     hr = E_INVALIDARG;
   if (hr == S_OK) {
     const auto& layout = binding->layout;
+    const size_t rows = layout.height + (layout.format == QCDX_FORMAT_NV12 ? layout.height / 2 : 0);
+    const void* source = publish ? pixels.pData : map.pData;
+    const uint64_t sourceBytes = uint64_t(rows) * (publish ? pixels.RowPitch : layout.pitch);
+    const uint64_t copyBytes = uint64_t(region.bounds.right - region.bounds.left)
+                            * (region.bounds.bottom - region.bounds.top) * pixelBytes(layout);
+    trace.streaming = !region.bounds.empty() && copyBytes >= 65536 && sourceBytes <= SIZE_MAX
+                   && isWriteCombined(source, size_t(sourceBytes));
+    if (trace.streaming) MemoryBarrier();
     region.forEach([&](SurfaceRect area) {
       if (trace.enabled)
         trace.bytes += uint64_t(area.right - area.left) * (area.bottom - area.top) * pixelBytes(layout);
       if (publish)
-        copySurfaceRect(map.pData, layout.pitch, pixels.pData, pixels.RowPitch, pixelBytes(layout), area);
+        copyMappedRect(map.pData, layout.pitch, pixels.pData, pixels.RowPitch, pixelBytes(layout), area, trace.streaming);
       else
-        copySurfaceRect(pixels.pData, pixels.RowPitch, map.pData, layout.pitch, pixelBytes(layout), area);
+        copyMappedRect(pixels.pData, pixels.RowPitch, map.pData, layout.pitch, pixelBytes(layout), area, trace.streaming);
       if (layout.format == QCDX_FORMAT_NV12) {
         const SurfaceRect chroma{area.left, area.top / 2, area.right, area.bottom / 2};
         auto sharedUv = static_cast<uint8_t*>(map.pData) + size_t(layout.pitch) * layout.height;
         auto imageUv = static_cast<uint8_t*>(pixels.pData) + size_t(pixels.RowPitch) * layout.height;
-        if (publish) copySurfaceRect(sharedUv, layout.pitch, imageUv, pixels.RowPitch, 1, chroma);
-        else copySurfaceRect(imageUv, pixels.RowPitch, sharedUv, layout.pitch, 1, chroma);
+        if (publish) copyMappedRect(sharedUv, layout.pitch, imageUv, pixels.RowPitch, 1, chroma, trace.streaming);
+        else copyMappedRect(imageUv, pixels.RowPitch, sharedUv, layout.pitch, 1, chroma, trace.streaming);
         if (trace.enabled) trace.bytes += uint64_t(chroma.right - chroma.left) * (chroma.bottom - chroma.top);
       }
     });
+    if (trace.streaming) MemoryBarrier();
   }
   trace.copied = trace.stamp();
   D3DDDICB_UNLOCK2 unlock = {};

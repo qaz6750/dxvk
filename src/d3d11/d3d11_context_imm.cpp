@@ -394,7 +394,8 @@ namespace dxvk {
       return E_INVALIDARG;
 
     m_parent->FlushInitCommands();
-    ExecuteFlush(GpuFlushType::ImplicitSynchronization, nullptr, false);
+    if (m_injectedChunks.load(std::memory_order_acquire) != m_flushedInjections)
+      ExecuteFlush(GpuFlushType::ImplicitSynchronization, nullptr, false);
     m_device->pollCompletions();
     if (!WaitForResource(*texture->GetImage(), DxvkCsThread::SynchronizeAll,
                          read ? D3D11_MAP_READ : D3D11_MAP_WRITE, 0))

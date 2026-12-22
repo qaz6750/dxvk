@@ -134,6 +134,10 @@ namespace dxvk {
       return m_isYCbCr;
     }
 
+    D3D11CommonTexture* GetTexture() const {
+      return m_texture;
+    }
+
     /**
      * \brief Queries base image
      *
@@ -165,6 +169,14 @@ namespace dxvk {
       return m_layers;
     }
 
+    const DxvkImageViewKey& GetViewInfo() const {
+      return m_viewInfo;
+    }
+
+    const DXGI_VK_FORMAT_FAMILY& GetFormatFamily() const {
+      return m_formatFamily;
+    }
+
     /**
      * \brief Retrieves image views
      *
@@ -186,11 +198,14 @@ namespace dxvk {
   private:
 
     Com<ID3D11Resource>                   m_resource;
+    D3D11CommonTexture*                   m_texture = nullptr;
 
     Rc<DxvkImage>                         m_image;
     Rc<DxvkImage>                         m_shadow;
 
     VkImageSubresourceLayers              m_layers = { };
+    DxvkImageViewKey                      m_viewInfo = { };
+    DXGI_VK_FORMAT_FAMILY                 m_formatFamily = { };
 
     std::array<Rc<DxvkImageView>, 2>      m_views;
     bool                                  m_isYCbCr = false;
@@ -663,12 +678,21 @@ namespace dxvk {
       ExportMode exportMode;
     };
 
+    struct ScratchShadow {
+      VkFormat                         format = VK_FORMAT_UNDEFINED;
+      VkExtent3D                       extent = { 0u, 0u, 0u };
+      VkImageUsageFlags                usage  = 0u;
+      Rc<DxvkImage>                    image;
+      std::array<Rc<DxvkImageView>, 2> views;
+    };
+
     D3D11ImmediateContext*  m_ctx;
 
     Rc<DxvkDevice>          m_device;
     Rc<DxvkShader>          m_vs;
     Rc<DxvkShader>          m_fs;
     Rc<DxvkBuffer>          m_ubo;
+    ScratchShadow           m_inputShadow;
 
     VkExtent2D m_dstExtent      = { 0u, 0u };
     float      m_dstSizeFact[2] = { 1.0f, 1.0f };
@@ -688,6 +712,13 @@ namespace dxvk {
     void BlitStream(
       const D3D11VideoProcessorStreamState* pStreamState,
       const D3D11_VIDEO_PROCESSOR_STREAM*   pStream);
+
+    ScratchShadow& GetInputShadow(
+      const D3D11VideoProcessorView&        View);
+
+    void CopyBufferToShadow(
+      const D3D11VideoProcessorView&        View,
+      const Rc<DxvkImage>&                  Shadow);
 
     void CopyBaseImageToShadow(
       const D3D11VideoProcessorView&        View);

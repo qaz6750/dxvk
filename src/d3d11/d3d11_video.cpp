@@ -194,7 +194,9 @@ namespace dxvk {
           D3D11Device*            pDevice,
           ID3D11Resource*         pResource,
           DxvkImageViewKey        viewInfo)
-  : m_resource(pResource), m_image(GetCommonTexture(pResource)->GetImage()) {
+  : m_resource(pResource),
+    m_texture(GetCommonTexture(pResource)),
+    m_image(m_texture->GetImage()) {
     D3D11_COMMON_RESOURCE_DESC resourceDesc = { };
     GetCommonResourceDesc(pResource, &resourceDesc);
 
@@ -207,25 +209,39 @@ namespace dxvk {
     viewInfo.packedSwizzle = DxvkImageViewKey::packSwizzle(formatInfo.Swizzle);
     viewInfo.aspects = aspectMask;
 
+    m_viewInfo = viewInfo;
+    m_formatFamily = formatFamily;
+
     m_layers.aspectMask = aspectMask;
     m_layers.baseArrayLayer = viewInfo.layerIndex;
     m_layers.layerCount = viewInfo.layerCount;
     m_layers.mipLevel = viewInfo.mipIndex;
 
-    // Create shadow image if we know that the base image is incompatible
-    // with the required usage flags and cannot be relocated.
-    if (m_image->info().shared && (m_image->info().usage & viewInfo.usage) != viewInfo.usage) {
+    m_isYCbCr = IsYCbCrFormat(resourceDesc.Format);
+
+    // Buffer-backed input views (e.g. multi-layer NV12 decoder arrays) reuse a
+    // shared scratch shadow image on D3D11VideoContext instead of allocating a
+    // dedicated VkImage per view.
+    if (!m_image && (viewInfo.usage & VK_IMAGE_USAGE_SAMPLED_BIT))
+      return;
+
+    // Create shadow image if the resource is buffer-backed for output or if
+    // the base image is shared and incompatible with the required usage flags.
+    if (!m_image || (m_image->info().shared && (m_image->info().usage & viewInfo.usage) != viewInfo.usage)) {
       DxvkImageCreateInfo imageInfo = { };
-      imageInfo.type = m_image->info().type;
+      imageInfo.type = m_image ? m_image->info().type : VK_IMAGE_TYPE_2D;
       imageInfo.format = viewInfo.format;
-      imageInfo.sampleCount = m_image->info().sampleCount;
-      imageInfo.extent = m_image->mipLevelExtent(viewInfo.mipIndex);
+      imageInfo.sampleCount = m_image ? m_image->info().sampleCount : VK_SAMPLE_COUNT_1_BIT;
+      imageInfo.extent = m_image ? m_image->mipLevelExtent(viewInfo.mipIndex)
+                                 : m_texture->MipLevelExtent(viewInfo.mipIndex);
       imageInfo.numLayers = viewInfo.layerCount;
       imageInfo.mipLevels = viewInfo.mipCount;
       imageInfo.usage = viewInfo.usage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
       imageInfo.stages = VK_PIPELINE_STAGE_TRANSFER_BIT;
       imageInfo.access = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+      imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
       imageInfo.layout = VK_IMAGE_LAYOUT_GENERAL;
+      imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
       imageInfo.debugName = "Video shadow image";
 
       if (viewInfo.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) {
@@ -264,8 +280,6 @@ namespace dxvk {
 
       m_views[i] = (m_shadow ? m_shadow : m_image)->createView(viewInfo);
     }
-
-    m_isYCbCr = IsYCbCrFormat(resourceDesc.Format);
   }
 
 
@@ -275,8 +289,9 @@ namespace dxvk {
 
 
   bool D3D11VideoProcessorView::IsYCbCrFormat(DXGI_FORMAT Format) {
-    static const std::array<DXGI_FORMAT, 3> s_formats = {{
+    static const std::array<DXGI_FORMAT, 4> s_formats = {{
       DXGI_FORMAT_NV12,
+      DXGI_FORMAT_P010,
       DXGI_FORMAT_YUY2,
       DXGI_FORMAT_AYUV,
     }};
@@ -1449,12 +1464,24 @@ namespace dxvk {
 
     auto& view = static_cast<D3D11VideoProcessorInputView*>(pStream->pInputSurface)->GetCommon();
 
-    CopyBaseImageToShadow(view);
+    Rc<DxvkImage> inputImage;
+    std::array<Rc<DxvkImageView>, 2> inputViews;
+
+    if (!view.GetImage() && !view.GetShadow()) {
+      auto& shadow = GetInputShadow(view);
+      CopyBufferToShadow(view, shadow.image);
+      inputImage = shadow.image;
+      inputViews = shadow.views;
+    } else {
+      CopyBaseImageToShadow(view);
+      inputImage = view.GetShadow() ? view.GetShadow() : view.GetImage();
+      inputViews = view.GetViews();
+    }
 
     m_ctx->EmitCs([this,
       cStreamState  = *pStreamState,
-      cImage        = view.GetImage(),
-      cViews        = view.GetViews(),
+      cImage        = std::move(inputImage),
+      cViews        = std::move(inputViews),
       cSrcIsYCbCr   = view.IsYCbCr(),
       cDstIsYCbCr   = m_dstIsYCbCr,
       cDstExtent    = m_dstExtent,
@@ -1521,7 +1548,7 @@ namespace dxvk {
       if (cSrcIsYCbCr && !cDstIsYCbCr)
         ApplyYCbCrMatrix(uboData.colorMatrix, cStreamState.colorSpace.YCbCr_Matrix);
 
-      if (cStreamState.colorSpace.Nominal_Range) {
+      if (cStreamState.colorSpace.Nominal_Range == D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235) {
         uboData.yMin = 0.0627451f;
         uboData.yMax = 0.9215686f;
       }
@@ -1554,6 +1581,103 @@ namespace dxvk {
   }
 
 
+  D3D11VideoContext::ScratchShadow& D3D11VideoContext::GetInputShadow(
+    const D3D11VideoProcessorView&        View) {
+    const auto& baseViewInfo = View.GetViewInfo();
+    const auto& formatFamily = View.GetFormatFamily();
+    VkImageSubresourceLayers layers = View.GetImageSubresource();
+    VkExtent3D extent = View.GetTexture()->MipLevelExtent(layers.mipLevel);
+
+    if (m_inputShadow.image
+     && m_inputShadow.format == baseViewInfo.format
+     && m_inputShadow.extent.width == extent.width
+     && m_inputShadow.extent.height == extent.height
+     && m_inputShadow.extent.depth == extent.depth
+     && m_inputShadow.usage == baseViewInfo.usage)
+      return m_inputShadow;
+
+    DxvkImageCreateInfo imageInfo = { };
+    imageInfo.type = VK_IMAGE_TYPE_2D;
+    imageInfo.format = baseViewInfo.format;
+    imageInfo.sampleCount = VK_SAMPLE_COUNT_1_BIT;
+    imageInfo.extent = extent;
+    imageInfo.numLayers = layers.layerCount;
+    imageInfo.mipLevels = 1u;
+    imageInfo.usage = baseViewInfo.usage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    imageInfo.stages = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    imageInfo.access = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+    imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+    imageInfo.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    imageInfo.debugName = "Video input shadow image";
+
+    if (baseViewInfo.aspects != VK_IMAGE_ASPECT_COLOR_BIT) {
+      imageInfo.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT
+                      |  VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+    }
+
+    m_inputShadow = { };
+    m_inputShadow.format = baseViewInfo.format;
+    m_inputShadow.extent = extent;
+    m_inputShadow.usage = baseViewInfo.usage;
+    m_inputShadow.image = m_device->createImage(imageInfo, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+
+    DxvkImageViewKey viewInfo = baseViewInfo;
+    viewInfo.layerIndex = 0u;
+    viewInfo.mipIndex = 0u;
+
+    VkImageAspectFlags aspectMask = baseViewInfo.aspects;
+    for (uint32_t i = 0; aspectMask && i < m_inputShadow.views.size(); i++) {
+      viewInfo.aspects = vk::getNextAspect(aspectMask);
+
+      if (viewInfo.aspects != VK_IMAGE_ASPECT_COLOR_BIT)
+        viewInfo.format = formatFamily.Formats[i];
+
+      m_inputShadow.views[i] = m_inputShadow.image->createView(viewInfo);
+    }
+
+    return m_inputShadow;
+  }
+
+
+  void D3D11VideoContext::CopyBufferToShadow(
+    const D3D11VideoProcessorView&        View,
+    const Rc<DxvkImage>&                  Shadow) {
+    VkImageSubresourceLayers imageLayers = View.GetImageSubresource();
+    auto texture = View.GetTexture();
+    VkExtent3D extent = texture->MipLevelExtent(imageLayers.mipLevel);
+    VkFormat packedFormat = texture->GetPackedFormat();
+
+    for (uint32_t i = 0; i < imageLayers.layerCount; i++) {
+      uint32_t subresource = D3D11CalcSubresource(
+        imageLayers.mipLevel, imageLayers.baseArrayLayer + i, texture->Desc()->MipLevels);
+
+      for (VkImageAspectFlags aspects = imageLayers.aspectMask; aspects; ) {
+        VkImageAspectFlags aspect = vk::getNextAspect(aspects);
+        auto layout = texture->GetSubresourceLayout(aspect, subresource);
+        VkImageSubresourceLayers dstLayers = { aspect, 0, i, 1 };
+
+        m_ctx->EmitCs([
+          cDstImage   = Shadow,
+          cDstLayers  = dstLayers,
+          cDstExtent  = extent,
+          cSrcBuffer  = texture->GetMappedBuffer(subresource),
+          cSrcLayout  = layout,
+          cSrcFormat  = packedFormat
+        ] (DxvkContext* ctx) {
+          ctx->copyBufferToImage(
+            cDstImage, cDstLayers, VkOffset3D{ 0, 0, 0 }, cDstExtent,
+            cSrcBuffer, cSrcLayout.Offset, cSrcLayout.RowPitch, cSrcLayout.DepthPitch,
+            cSrcFormat);
+        });
+      }
+
+      if (texture->HasSequenceNumber())
+        texture->TrackSequenceNumber(subresource, m_ctx->GetCurrentSequenceNumber());
+    }
+  }
+
+
   void D3D11VideoContext::CopyBaseImageToShadow(
     const D3D11VideoProcessorView&        View) {
     auto shadow = View.GetShadow();
@@ -1563,11 +1687,16 @@ namespace dxvk {
 
     VkImageSubresourceLayers imageLayers = View.GetImageSubresource();
 
-    VkImageSubresourceLayers shadowLayers = { };
-    shadowLayers.aspectMask = imageLayers.aspectMask;
-    shadowLayers.layerCount = imageLayers.layerCount;
+    if (auto baseImage = View.GetImage()) {
+      VkImageSubresourceLayers shadowLayers = { };
+      shadowLayers.aspectMask = imageLayers.aspectMask;
+      shadowLayers.layerCount = imageLayers.layerCount;
 
-    m_ctx->SyncImage(shadow, shadowLayers, View.GetImage(), imageLayers);
+      m_ctx->SyncImage(shadow, shadowLayers, baseImage, imageLayers);
+      return;
+    }
+
+    CopyBufferToShadow(View, shadow);
   }
 
 
@@ -1580,11 +1709,42 @@ namespace dxvk {
 
     VkImageSubresourceLayers imageLayers = View.GetImageSubresource();
 
-    VkImageSubresourceLayers shadowLayers = { };
-    shadowLayers.aspectMask = imageLayers.aspectMask;
-    shadowLayers.layerCount = imageLayers.layerCount;
+    if (auto baseImage = View.GetImage()) {
+      VkImageSubresourceLayers shadowLayers = { };
+      shadowLayers.aspectMask = imageLayers.aspectMask;
+      shadowLayers.layerCount = imageLayers.layerCount;
 
-    m_ctx->SyncImage(View.GetImage(), imageLayers, shadow, shadowLayers);
+      m_ctx->SyncImage(baseImage, imageLayers, shadow, shadowLayers);
+      return;
+    }
+
+    auto texture = View.GetTexture();
+    VkExtent3D extent = texture->MipLevelExtent(imageLayers.mipLevel);
+    VkFormat packedFormat = texture->GetPackedFormat();
+
+    for (uint32_t i = 0; i < imageLayers.layerCount; i++) {
+      uint32_t subresource = D3D11CalcSubresource(
+        imageLayers.mipLevel, imageLayers.baseArrayLayer + i, texture->Desc()->MipLevels);
+
+      for (VkImageAspectFlags aspects = imageLayers.aspectMask; aspects; ) {
+        VkImageAspectFlags aspect = vk::getNextAspect(aspects);
+        auto layout = texture->GetSubresourceLayout(aspect, subresource);
+        VkImageSubresourceLayers srcLayers = { aspect, 0, i, 1 };
+
+        m_ctx->EmitCs([
+          cSrcImage   = shadow,
+          cSrcLayers  = srcLayers,
+          cSrcExtent  = extent,
+          cDstBuffer  = texture->GetMappedBuffer(subresource),
+          cDstLayout  = layout,
+          cDstFormat  = packedFormat
+        ] (DxvkContext* ctx) {
+          ctx->copyImageToBuffer(
+            cDstBuffer, cDstLayout.Offset, cDstLayout.RowPitch, cDstLayout.DepthPitch,
+            cDstFormat, cSrcImage, cSrcLayers, VkOffset3D{ 0, 0, 0 }, cSrcExtent);
+        });
+      }
+    }
   }
 
 

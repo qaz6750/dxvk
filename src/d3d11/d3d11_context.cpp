@@ -5688,7 +5688,53 @@ namespace dxvk {
     if (!util::isBlockAligned(offset, extent, formatInfo->blockSize, mipExtent))
       return;
 
-    auto stagingSlice = AllocStagingBuffer(util::computeImageDataSize(packedFormat, extent));
+    VkDeviceSize dataSize = util::computeImageDataSize(packedFormat, extent);
+
+    if constexpr (!IsDeferred) {
+      if (!pDstTexture->HasImage()
+       && offset.x == 0 && offset.y == 0 && offset.z == 0
+       && extent.width == mipExtent.width
+       && extent.height == mipExtent.height
+       && extent.depth == mipExtent.depth) {
+        Rc<DxvkBuffer> dstBuffer = pDstTexture->GetMappedBuffer(DstSubresource);
+        if (dstBuffer && dstBuffer->info().size == dataSize) {
+          auto immCtx = static_cast<ContextType*>(this);
+          m_device->pollCompletions();
+
+          uint64_t seq = pDstTexture->GetSequenceNumber(DstSubresource);
+          bool csIdle = seq <= immCtx->m_csThread.lastSequenceNumber();
+          void* mapPtr = dstBuffer->mapPtr(0);
+
+          if (csIdle && mapPtr && !dstBuffer->isInUse(DxvkAccess::Read)) {
+            util::packImageData(mapPtr,
+              pSrcData, SrcRowPitch, SrcDepthPitch, 0, 0,
+              pDstTexture->GetVkImageType(), extent, 1,
+              formatInfo, formatInfo->aspectMask);
+            return;
+          }
+
+          Rc<DxvkResourceAllocation> dstSlice = pDstTexture->DiscardSlice(DstSubresource);
+          if (dstSlice && dstSlice->mapPtr()) {
+            util::packImageData(dstSlice->mapPtr(),
+              pSrcData, SrcRowPitch, SrcDepthPitch, 0, 0,
+              pDstTexture->GetVkImageType(), extent, 1,
+              formatInfo, formatInfo->aspectMask);
+
+            EmitCs([
+              cDstBuffer = std::move(dstBuffer),
+              cDstSlice  = std::move(dstSlice)
+            ] (DxvkContext* ctx) mutable {
+              ctx->invalidateBuffer(cDstBuffer, std::move(cDstSlice));
+            });
+
+            immCtx->ThrottleAllocation();
+            return;
+          }
+        }
+      }
+    }
+
+    auto stagingSlice = AllocStagingBuffer(dataSize);
 
     util::packImageData(stagingSlice.mapPtr(0),
       pSrcData, SrcRowPitch, SrcDepthPitch, 0, 0,

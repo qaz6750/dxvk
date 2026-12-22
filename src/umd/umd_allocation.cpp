@@ -269,7 +269,10 @@ HRESULT RuntimeMemory::allocate(RuntimeAllocation& out, HANDLE resource, UINT wi
     case DXGI_FORMAT_R8G8B8A8_UNORM: layout.format = 32; break;
     default: return DXGI_ERROR_UNSUPPORTED;
   }
-  layout.pitch = (rowBytes(layout) + 3u) & ~3u;
+  // Align packed color surface rows to 32 bytes so A660 2D GPU publish works
+  // for arbitrary window widths (matching KMD standard allocations).
+  const UINT pitchAlign = layout.format == QCDX_FORMAT_NV12 ? 3u : 31u;
+  layout.pitch = (rowBytes(layout) + pitchAlign) & ~pitchAlign;
   const auto bytes = surfaceBytes(layout);
   if (bytes > maxSurfaceSize) return E_OUTOFMEMORY;
   layout.size = UINT(bytes);

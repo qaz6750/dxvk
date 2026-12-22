@@ -209,6 +209,8 @@ void APIENTRY checkCaptureFormat(D3D10DDI_HDEVICE h, DXGI_FORMAT format, UINT* o
     *out |= D3D11_1DDI_FORMAT_SUPPORT_CAPTURE;
   if (hr == S_OK && (support & D3D11_FORMAT_SUPPORT_TEXTURE2D) && (device->video.profiles & formatProfiles(format)))
     *out |= D3D11_1DDI_FORMAT_SUPPORT_DECODER_OUTPUT;
+  if (hr == S_OK)
+    addVideoProcessorFormatSupport(device, format, out);
   if (FAILED(hr)) device->error(hr);
 }
 

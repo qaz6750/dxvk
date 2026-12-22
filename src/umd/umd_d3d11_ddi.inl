@@ -12,7 +12,7 @@ HRESULT createResourceData11(Device* device, const D3D11DDIARG_CREATERESOURCE* a
   if (args->BindFlags & D3D11_DDI_BIND_DECODER) {
     if (!device->video.profiles || args->pPrimaryDesc || args->pInitialDataUP || args->MiscFlags
         || args->MipLevels != 1 || args->SampleDesc.Count != 1 || args->SampleDesc.Quality)
-      return DXGI_ERROR_UNSUPPORTED;
+      return E_INVALIDARG;
     if (args->ResourceDimension == D3D10DDIRESOURCE_BUFFER) {
       if (args->BindFlags != D3D11_DDI_BIND_DECODER || std::find(std::begin(decodeBufferTypes), std::end(decodeBufferTypes), args->DecoderBufferType) == std::end(decodeBufferTypes))
         return E_INVALIDARG;

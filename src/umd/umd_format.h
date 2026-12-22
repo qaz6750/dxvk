@@ -35,6 +35,34 @@ inline UINT nativeFormatCaps(DXGI_FORMAT format, UINT api) {
   return result;
 }
 
+inline bool optionalDdiFormat(DXGI_FORMAT format) {
+  switch (format) {
+    case DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM:
+    case DXGI_FORMAT_AYUV:
+    case DXGI_FORMAT_Y410:
+    case DXGI_FORMAT_Y416:
+    case DXGI_FORMAT_NV12:
+    case DXGI_FORMAT_P010:
+    case DXGI_FORMAT_P016:
+    case DXGI_FORMAT_420_OPAQUE:
+    case DXGI_FORMAT_YUY2:
+    case DXGI_FORMAT_Y210:
+    case DXGI_FORMAT_Y216:
+    case DXGI_FORMAT_NV11:
+    case DXGI_FORMAT_AI44:
+    case DXGI_FORMAT_IA44:
+    case DXGI_FORMAT_P8:
+    case DXGI_FORMAT_A8P8:
+    case DXGI_FORMAT_B4G4R4A4_UNORM:
+    case DXGI_FORMAT_P208:
+    case DXGI_FORMAT_V208:
+    case DXGI_FORMAT_V408:
+      return true;
+    default:
+      return false;
+  }
+}
+
 template<typename Check>
 HRESULT queryNativeFormatCaps(DXGI_FORMAT format, UINT* output, Check&& check) {
   if (!output) return E_INVALIDARG;
@@ -48,7 +76,13 @@ HRESULT queryNativeFormatCaps(DXGI_FORMAT format, UINT* output, Check&& check) {
   }
   UINT support = 0;
   const HRESULT hr = check(format, &support);
-  if (hr != S_OK) return hr == E_INVALIDARG || SUCCEEDED(hr) ? E_FAIL : hr;
+  if (hr != S_OK) {
+    if (optionalDdiFormat(format)) {
+      *output = D3D10_DDI_FORMAT_SUPPORT_NOT_SUPPORTED;
+      return S_OK;
+    }
+    return hr == E_INVALIDARG || SUCCEEDED(hr) ? E_FAIL : hr;
+  }
   *output = nativeFormatCaps(format, support);
   return S_OK;
 }

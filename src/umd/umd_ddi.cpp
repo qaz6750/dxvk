@@ -66,6 +66,8 @@ struct Device {
   ComPtr<ID3D11Device> backend;
   ComPtr<ID3D11DeviceContext> context;
   ComPtr<ID3D11DeviceContext1> context1;
+  ComPtr<ID3D11VideoDevice> videoDevice;
+  ComPtr<ID3D11VideoContext> videoContext;
   ComPtr<ID3D11Query> predicate;
   ComPtr<ID3D11Texture2D> rotationScratch;
   bool rotationUsedSinceTrim = false;
@@ -136,7 +138,8 @@ struct Device {
         clearRegisteredChildren(this);
         for (auto& bindings : classBindings) { bindings.pointers.clear(); bindings.owners.clear(); }
         inputLayout.reset();
-        rotationScratch.Reset(); predicate.Reset(); context1.Reset(); context.Reset(); backend.Reset();
+        rotationScratch.Reset(); predicate.Reset(); videoContext.Reset(); videoDevice.Reset();
+        context1.Reset(); context.Reset(); backend.Reset();
       });
     } catch (...) { result = E_FAIL; }
     try {
@@ -3527,6 +3530,8 @@ HRESULT createDdiDevice(const dxvk::umd::AdapterIdentity& adapter, D3D10DDIARG_C
   if constexpr (wddmDeviceTable<Table> || std::is_same_v<Table, D3D11_1DDI_DEVICEFUNCS>) {
     const auto hr1 = device->context.As(&device->context1);
     if (FAILED(hr1)) return hr1;
+    device->backend.As(&device->videoDevice);
+    device->context.As(&device->videoContext);
   }
   if constexpr (isD3D11) {
     // Backend construction can submit its own initialization buffers before

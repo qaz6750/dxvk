@@ -24,11 +24,22 @@ void signatureOrdinals11(std::vector<dxvk::umd::ShaderIo11>& decoded,
     }
   }
 }
-HRESULT compileNativeShader11(Device* device, Shader& shader, const dxvk::umd::ShaderCode11& code) {
+HRESULT compileNativeShader11(Device* device, Shader& shader, const dxvk::umd::ShaderCode11& code,
+    bool* recompiled = nullptr) {
   using dxvk::umd::ShaderStage;
+  if (recompiled) *recompiled = false;
+  if (!shader.compiledNative11.empty()
+      && shader.compiledInputs == code.inputs
+      && shader.compiledOutputs == code.outputs
+      && shader.compiledPatch == code.patch) return S_OK;
   std::vector<unsigned char> binary;
   if (!dxvk::umd::buildShader11Container(code, binary)) return E_INVALIDARG;
-  if (shader.compiledNative11 == binary) return S_OK;
+  if (shader.compiledNative11 == binary) {
+    shader.compiledInputs = code.inputs;
+    shader.compiledOutputs = code.outputs;
+    shader.compiledPatch = code.patch;
+    return S_OK;
+  }
   const auto linkage = shader.linkage.Get();
   HRESULT hr = E_INVALIDARG;
   switch (shader.stage) {
@@ -78,7 +89,13 @@ HRESULT compileNativeShader11(Device* device, Shader& shader, const dxvk::umd::S
       else if (!FAILED(hr)) hr = E_FAIL;
     } break;
   }
-  if (hr == S_OK) shader.compiledNative11 = std::move(binary);
+  if (hr == S_OK) {
+    shader.compiledInputs = code.inputs;
+    shader.compiledOutputs = code.outputs;
+    shader.compiledPatch = code.patch;
+    shader.compiledNative11 = std::move(binary);
+    if (recompiled) *recompiled = true;
+  }
   return hr;
 }
 template<typename Signature = D3D10DDIARG_STAGE_IO_SIGNATURES, typename Tessellation = D3D11DDIARG_TESSELLATION_IO_SIGNATURES>
@@ -390,27 +407,30 @@ bool prepareNativeGraphics11(Device* device) {
     device->geometryShader, device->pixelShader};
   const bool passthrough = shaders[3] && shaders[3]->streamOutputPassthrough;
   const size_t prior = patch ? 2 : 0;
-  std::array<std::optional<dxvk::umd::ShaderCode11>, 5> codes;
+  struct StageIo {
+    std::vector<dxvk::umd::ShaderIo11> inputs, outputs, patch;
+  };
+  std::array<std::optional<StageIo>, 5> stages;
   try {
     for (size_t i = 0; i < shaders.size(); ++i) if (shaders[i]) {
       if (!shaders[i]->native11 || device->classBindings[UINT(shaders[i]->stage)].pointers.size() != shaders[i]->native11->interfaceSlots) {
         device->error(E_INVALIDARG); return false;
       }
-      codes[i] = *shaders[i]->native11;
+      stages[i].emplace(StageIo{shaders[i]->native11->inputs, shaders[i]->native11->outputs, shaders[i]->native11->patch});
     }
     if (!device->nativeTable11 && !(shaders[3] && shaders[3]->withStreamOutput)) {
-      const auto& rasterProducer = codes[3] ? *codes[3] : *codes[0];
+      const auto& rasterProducer = shaders[3] ? *shaders[3]->native11 : *shaders[0]->native11;
       if (!dxvk::umd::shaderRasterPosition(rasterProducer)) {
         device->error(E_INVALIDARG); return false;
       }
     }
-    for (auto& input : codes[0]->inputs) if (!input.systemValue) {
+    for (auto& input : stages[0]->inputs) if (!input.systemValue) {
       const auto layout = device->inputLayout;
       if (!layout || !layout->backend || input.registerIndex >= layout->inputTypes.size()
           || layout->inputTypes[input.registerIndex] == ShaderScalar::Unknown) { device->error(E_INVALIDARG); return false; }
       input.scalar = layout->inputTypes[input.registerIndex];
     }
-    if (codes[4]) for (auto& output : codes[4]->outputs) if (output.systemValue == 64) {
+    if (stages[4]) for (auto& output : stages[4]->outputs) if (output.systemValue == 64) {
       if (output.registerIndex >= device->targetTypes.size()) { device->error(E_INVALIDARG); return false; }
       if (device->targetTypes[output.registerIndex] != ShaderScalar::Unknown) output.scalar = device->targetTypes[output.registerIndex];
     }
@@ -424,28 +444,37 @@ bool prepareNativeGraphics11(Device* device) {
       }
       // A public GS made from VS/DS tokens is stream-output passthrough. The
       // backend consumes the upstream output signature as its input signature.
-      const auto& inputs = shaders[next]->stage == ShaderStage::Geometry && codes[next]->stage != ShaderStage::Geometry
-        ? codes[next]->outputs : codes[next]->inputs;
+      const auto& inputs = shaders[next]->stage == ShaderStage::Geometry && shaders[next]->native11->stage != ShaderStage::Geometry
+        ? stages[next]->outputs : stages[next]->inputs;
       std::vector<dxvk::umd::ShaderIo11> linked;
-      if (!dxvk::umd::linkShader11Outputs(codes[i]->outputs, inputs, stream, linked)) { device->error(E_INVALIDARG); return false; }
-      codes[i]->outputs = std::move(linked);
+      if (!dxvk::umd::linkShader11Outputs(stages[i]->outputs, inputs, stream, linked)) { device->error(E_INVALIDARG); return false; }
+      stages[i]->outputs = std::move(linked);
     }
-    if (codes[1] && codes[2]) {
+    if (stages[1] && stages[2]) {
       std::vector<dxvk::umd::ShaderIo11> linked;
-      if (!dxvk::umd::linkShader11Outputs(codes[1]->patch, codes[2]->patch, 0, linked)) { device->error(E_INVALIDARG); return false; }
-      codes[1]->patch = std::move(linked);
+      if (!dxvk::umd::linkShader11Outputs(stages[1]->patch, stages[2]->patch, 0, linked)) { device->error(E_INVALIDARG); return false; }
+      stages[1]->patch = std::move(linked);
     }
-    if (passthrough && (!codes[prior] || codes[prior]->interfaceSlots)) {
+    if (passthrough && (!shaders[prior] || shaders[prior]->native11->interfaceSlots)) {
       device->error(E_INVALIDARG); return false;
     }
     // Compile every changed signature before committing the first binding.
+    std::array<bool, 5> recompiled{};
     for (size_t i = 0; i < shaders.size(); ++i) if (shaders[i] && !(i == 3 && passthrough)) {
-      const HRESULT hr = compileNativeShader11(device, *shaders[i], *codes[i]);
+      if (!shaders[i]->compiledNative11.empty()
+          && shaders[i]->compiledInputs == stages[i]->inputs
+          && shaders[i]->compiledOutputs == stages[i]->outputs
+          && shaders[i]->compiledPatch == stages[i]->patch) continue;
+      auto code = *shaders[i]->native11;
+      code.inputs = std::move(stages[i]->inputs);
+      code.outputs = std::move(stages[i]->outputs);
+      code.patch = std::move(stages[i]->patch);
+      const HRESULT hr = compileNativeShader11(device, *shaders[i], code, &recompiled[i]);
       if (FAILED(hr)) { device->error(hr); return false; }
     }
     if (passthrough && !preparePassthroughGeometryShader(device, shaders[prior]->compiledNative11)) return false;
-    for (auto shader : shaders) if (shader)
-      bindNativeShader11(device, shader->stage, shader, device->classBindings[UINT(shader->stage)]);
+    for (size_t i = 0; i < shaders.size(); ++i) if (shaders[i] && (recompiled[i] || (i == 3 && passthrough)))
+      bindNativeShader11(device, shaders[i]->stage, shaders[i], device->classBindings[UINT(shaders[i]->stage)]);
     device->graphicsShadersReady = true;
     return true;
   } catch (const std::bad_alloc&) { device->error(E_OUTOFMEMORY); }

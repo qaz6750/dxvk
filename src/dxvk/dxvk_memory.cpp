@@ -906,7 +906,14 @@ namespace dxvk {
       uint32_t minResourcesPerChunk = 4u;
 
       if (allocationInfo.properties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
-        if (allocationInfo.properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) {
+#ifdef _WIN32
+        const bool keepSmallCached =
+          (type.properties.propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) &&
+          m_device->adapter()->info().driverId == VK_DRIVER_ID_MESA_TURNIP;
+#else
+        const bool keepSmallCached = false;
+#endif
+        if ((allocationInfo.properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) && !keepSmallCached) {
           // For HVV allocations, it may be beneficial to ignore the chunk size
           // limit if the resource is large. HVV is usually slow to allocate
           // from and may be very limited in size, so we should avoid dedicated
@@ -1832,6 +1839,14 @@ namespace dxvk {
     if (&pool == &type.mappedPool)
       maxUnusedMemory *= 4u;
 
+#ifdef _WIN32
+    // Windows Turnip flushes every live HOST_CACHED BO on each submission;
+    // do not retain empty HOST_CACHED chunks across frames.
+    if ((type.properties.propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
+     && m_device->adapter()->info().driverId == VK_DRIVER_ID_MESA_TURNIP)
+      maxUnusedMemory = 0u;
+#endif
+
     // Factor current memory allocation into the decision to free chunks
     VkDeviceSize heapBudget = type.heap->memoryBudget;
     VkDeviceSize heapAllocated = getMemoryStats(type.heap->index).memoryAllocated;
@@ -2056,6 +2071,13 @@ namespace dxvk {
   VkDeviceSize DxvkMemoryAllocator::determineMaxChunkSize(
     const DxvkMemoryType&       type,
           bool                  mappable) const {
+#ifdef _WIN32
+    // Keep HOST_CACHED pools small on Windows Turnip so per-submit KMD cache
+    // maintenance only covers actively used staging memory.
+    if ((type.properties.propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
+     && m_device->adapter()->info().driverId == VK_DRIVER_ID_MESA_TURNIP)
+      return DxvkMemoryPool::MinChunkSize;
+#endif
     VkDeviceSize size = DxvkMemoryPool::MaxChunkSize;
 
     // Prefer smaller chunks for host-visible allocations in order to

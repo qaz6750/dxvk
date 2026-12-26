@@ -84,6 +84,44 @@ bool writeSignature(const std::vector<ShaderIo11>& entries, util::FourCC tag,
     }
     const auto type = scalarType(entry.scalar);
     if (type == ir::ScalarType::eUnknown) return false;
+    if (entry.systemValue == 0) {
+      if (vertexInputs) {
+        // Vertex input attributes always start at component 0 of their
+        // location in CreateInputLayout. Widen sparse/offset masks (e.g. .xz
+        // or .z) from component 0 through the highest used component while
+        // preserving the read mask, unless another entry occupies lower lanes.
+        uint8_t declMask = 0;
+        for (uint32_t bit = 0; bit < 4; ++bit)
+          if (entry.mask >= (1u << bit)) declMask |= uint8_t(1u << bit);
+        uint8_t others = 0;
+        for (const auto& other : sorted)
+          if (&other != &entry && other.stream == entry.stream
+              && other.registerIndex == entry.registerIndex)
+            others |= other.mask;
+        if (!(others & declMask)) {
+          signature.add(dxbc::SignatureEntry(name, index, int32_t(entry.registerIndex), entry.stream,
+            uint32_t(declMask) | (uint32_t(entry.mask) << 8), system, type));
+          continue;
+        }
+      }
+      // DXBC signature entries must have contiguous component masks; dxbc-spv
+      // derives component offset from tzcnt(mask) and width from popcnt(mask).
+      // Split sparse masks (e.g. .xz, .yw) into contiguous component runs.
+      uint8_t remaining = entry.mask;
+      while (remaining) {
+        uint32_t first = 0;
+        while (!(remaining & (1u << first))) ++first;
+        uint8_t run = 0;
+        for (uint32_t bit = first; bit < 4 && (remaining & (1u << bit)); ++bit)
+          run |= uint8_t(1u << bit);
+        remaining &= ~run;
+        const uint32_t runIndex = (!vertexInputs && first)
+          ? (32u + entry.registerIndex * 4u + first) : index;
+        signature.add(dxbc::SignatureEntry(name, runIndex, int32_t(entry.registerIndex), entry.stream,
+          uint32_t(run) | (input ? uint32_t(run) << 8 : 0), system, type));
+      }
+      continue;
+    }
     signature.add(dxbc::SignatureEntry(name, index, int32_t(entry.registerIndex), entry.stream,
       uint32_t(entry.mask) | (input ? uint32_t(entry.mask) << 8 : 0), system, type));
   }

@@ -33,6 +33,7 @@
 #include "umd_d3d11_desc.h"
 #include "umd_input_format.h"
 #include "umd_private_children.h"
+#include "umd_process_storage.h"
 #include "umd_video_frame.h"
 
 #include <wrl/client.h>
@@ -177,8 +178,10 @@ struct DeviceRecord {
   DevicePhase phase;
   std::shared_ptr<Device> owner;
 };
-std::mutex deviceStorageMutex;
-std::unordered_map<void*, DeviceRecord> deviceStorage;
+dxvk::umd::ProcessStorage<std::mutex> deviceStorageMutexLifetime;
+auto& deviceStorageMutex = deviceStorageMutexLifetime.get();
+dxvk::umd::ProcessStorage<std::unordered_map<void*, DeviceRecord>> deviceStorageLifetime;
+auto& deviceStorage = deviceStorageLifetime.get();
 
 void releaseDeviceStorage(void* storage, const std::shared_ptr<Device>& owner) {
   std::lock_guard<std::mutex> lock(deviceStorageMutex);
@@ -297,6 +300,12 @@ struct Resource {
   D3D11_1DDI_VIDEO_DECODER_BUFFER_TYPE decoderBuffer = D3D11_1DDI_VIDEO_DECODER_BUFFER_UNKNOWN;
   DXGI_FORMAT nativeFormat = DXGI_FORMAT_UNKNOWN;
   ComPtr<ID3D11Resource> backend;
+  // Non-owning cached view of backend when created as a buffer, avoiding
+  // per-bind QueryInterface/GetDesc on hot constant/vertex/index paths.
+  ID3D11Buffer* buffer = nullptr;
+  UINT bufferByteWidth = 0;
+  UINT bufferBindFlags = 0;
+  UINT bufferMiscFlags = 0;
   // Present callbacks can destroy and reclaim the runtime's Resource bytes.
   // A local Present owner keeps this allocation and readback alive separately.
   std::shared_ptr<PresentSurface> present;
@@ -325,6 +334,7 @@ struct ResourceRetirement final : dxvk::umd::RuntimeService::Retirement {
     // reference, not with this resource. An opened allocation is never
     // deallocated here in any case -- it belongs to the process that made it.
     resource->shared.reset();
+    resource->buffer = nullptr;
     resource->backend.Reset();
     if (FAILED(hr) && !device->retired) device->error(hr);
   }
@@ -335,8 +345,10 @@ struct ResourceRecord {
   ResourcePhase phase;
   std::shared_ptr<const char> reservation;
 };
-std::mutex resourceStorageMutex;
-std::unordered_map<void*, ResourceRecord> resourceStorage;
+dxvk::umd::ProcessStorage<std::mutex> resourceStorageMutexLifetime;
+auto& resourceStorageMutex = resourceStorageMutexLifetime.get();
+dxvk::umd::ProcessStorage<std::unordered_map<void*, ResourceRecord>> resourceStorageLifetime;
+auto& resourceStorage = resourceStorageLifetime.get();
 struct ComRetirement final : dxvk::umd::RuntimeService::Retirement {
   std::array<ComPtr<IUnknown>, 7> references;
   void release() noexcept override {
@@ -395,6 +407,9 @@ struct Shader : Child {
   ComPtr<ID3D11ClassLinkage> linkage;
   std::optional<dxvk::umd::ShaderCode11> native11;
   dxvk::umd::ShaderStreamOutput11 nativeStream;
+  std::vector<dxvk::umd::ShaderIo11> compiledInputs;
+  std::vector<dxvk::umd::ShaderIo11> compiledOutputs;
+  std::vector<dxvk::umd::ShaderIo11> compiledPatch;
   std::vector<unsigned char> compiledNative11;
   std::vector<unsigned char> passthroughSource;
   bool withStreamOutput = false;
@@ -453,8 +468,10 @@ struct Query : Child {
   bool retired = false;
 };
 struct RegisteredChildPrivate { uintptr_t reserved; };
-dxvk::umd::PrivateChildren<Query, dxvk::umd::RuntimeService> queryStorage;
-dxvk::umd::PrivateChildren<InputLayout, dxvk::umd::RuntimeService> layoutStorage;
+dxvk::umd::ProcessStorage<dxvk::umd::PrivateChildren<Query, dxvk::umd::RuntimeService>> queryStorageLifetime;
+auto& queryStorage = queryStorageLifetime.get();
+dxvk::umd::ProcessStorage<dxvk::umd::PrivateChildren<InputLayout, dxvk::umd::RuntimeService>> layoutStorageLifetime;
+auto& layoutStorage = layoutStorageLifetime.get();
 
 template<typename Object, typename Registry, typename Create>
 HRESULT createRegisteredChild(Device* device, Registry& registry, void* storage, Create&& create) {
@@ -959,6 +976,12 @@ HRESULT createResourceData(Device* device,
                          | ((args->MapFlags & D3D10_DDI_CPU_ACCESS_WRITE) ? D3D11_CPU_ACCESS_WRITE : 0);
       ComPtr<ID3D11Buffer> buffer;
       hr = device->backend->CreateBuffer(&desc, data, &buffer);
+      if (hr == S_OK && buffer) {
+        resource->buffer = buffer.Get();
+        resource->bufferByteWidth = desc.ByteWidth;
+        resource->bufferBindFlags = desc.BindFlags;
+        resource->bufferMiscFlags = desc.MiscFlags;
+      }
       resource->backend = buffer;
     } else if (args->ResourceDimension == D3D10DDIRESOURCE_TEXTURE1D) {
       ComPtr<ID3D11Texture1D> texture;
@@ -1606,14 +1629,17 @@ void APIENTRY copyRegion1(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE dst, UINT dstIn
     device->error(E_INVALIDARG); return;
   }
   if (box.left == box.right || box.top == box.bottom || box.front == box.back) return;
+  const bool blockCopy = source.blockBytes || destination.blockBytes;
+  const UINT srcElemBytes = source.blockBytes ? source.blockBytes : source.texelBytes;
+  const UINT dstElemBytes = destination.blockBytes ? destination.blockBytes : destination.texelBytes;
   if ((dxvk::umd::planar420SampleBytes(source.format) && ((x | y | box.left | box.right | box.top | box.bottom) & 1))
       || (!device->context1 && get(src)->backend.Get() == get(dst)->backend.Get() && srcIndex == dstIndex)
-      || ((source.blockBytes || destination.blockBytes)
+      || (blockCopy
         && (source.dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D
-          || source.blockBytes != destination.blockBytes || source.samples != 1 || destination.samples != 1
+          || srcElemBytes != dstElemBytes || source.samples != 1 || destination.samples != 1
           || !dxvk::umd::copyBlockRegion2D(source.width, source.height, destination.width, destination.height,
-              {box.left, box.top, box.right, box.bottom}, x, y, source.blockBytes)))
-      || (source.blockBytes ? z != 0
+              {box.left, box.top, box.right, box.bottom}, x, y, source.blockBytes, destination.blockBytes)))
+      || (blockCopy ? z != 0
         : !dxvk::umd::volumeCopyFits({destination.width, destination.height, destination.depth}, x, y, z,
             {box.right - box.left, box.bottom - box.top, box.back - box.front}))) {
     device->error(E_INVALIDARG); return;
@@ -1952,16 +1978,15 @@ void APIENTRY setConstantBuffers1(D3D10DDI_HDEVICE h, UINT start, UINT count,
   if (start > slots || count > slots - start || (count && !resources)) {
     device->error(E_INVALIDARG); return;
   }
-  ComPtr<ID3D11Buffer> ownedBuffers[slots];
   ID3D11Buffer* buffers[slots] = {};
   for (UINT i = 0; i < count; i++) {
     if (!resources[i].pDrvPrivate) continue;
     auto resource = get(resources[i]);
     if (!owned(device, resource)) return;
-    if (FAILED(resource->backend.As(&ownedBuffers[i]))) { device->error(E_INVALIDARG); return; }
-    D3D11_BUFFER_DESC desc = {}; ownedBuffers[i]->GetDesc(&desc);
-    if (!(desc.BindFlags & D3D11_BIND_CONSTANT_BUFFER)) { device->error(E_INVALIDARG); return; }
-    buffers[i] = ownedBuffers[i].Get();
+    if (!resource->buffer || !(resource->bufferBindFlags & D3D11_BIND_CONSTANT_BUFFER)) {
+      device->error(E_INVALIDARG); return;
+    }
+    buffers[i] = resource->buffer;
   }
   // Validate every resource before changing state, so an invalid tail cannot
   // leave a partially updated binding range. Null entries explicitly unbind.
@@ -2328,16 +2353,16 @@ void APIENTRY setVertexBuffers(D3D10DDI_HDEVICE h, UINT start, UINT count,
     device->error(E_INVALIDARG); return;
   }
   ID3D11Buffer* buffers[slots] = {};
-  ComPtr<ID3D11Buffer> references[slots];
   for (UINT i = 0; i < count; i++) {
     if (!objects[i].pDrvPrivate) continue;
     auto resource = get(objects[i]);
     if (!owned(device, resource)) return;
-    if (FAILED(resource->backend.As(&references[i]))) { device->error(E_INVALIDARG); return; }
-    D3D11_BUFFER_DESC desc = {}; references[i]->GetDesc(&desc);
-    if (!(desc.BindFlags & D3D11_BIND_VERTEX_BUFFER) || offsets[i] > desc.ByteWidth
-        || strides[i] > D3D11_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES) { device->error(E_INVALIDARG); return; }
-    buffers[i] = references[i].Get();
+    if (!resource->buffer || !(resource->bufferBindFlags & D3D11_BIND_VERTEX_BUFFER)
+        || offsets[i] > resource->bufferByteWidth
+        || strides[i] > D3D11_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES) {
+      device->error(E_INVALIDARG); return;
+    }
+    buffers[i] = resource->buffer;
   }
   try { if (count) device->context->IASetVertexBuffers(start, count, buffers, strides, offsets); }
   catch (const std::bad_alloc&) { device->error(E_OUTOFMEMORY); }
@@ -2392,19 +2417,19 @@ bool preparePassthroughGeometryShader(Device* device, const std::vector<unsigned
 }
 void APIENTRY setIndexBuffer(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE object, DXGI_FORMAT format, UINT offset) {
   auto device = get(h);
-  ComPtr<ID3D11Buffer> buffer;
+  ID3D11Buffer* buffer = nullptr;
   if (object.pDrvPrivate) {
     auto resource = get(object);
     if (!owned(device, resource)) return;
     if ((format != DXGI_FORMAT_R16_UINT && format != DXGI_FORMAT_R32_UINT)
-        || FAILED(resource->backend.As(&buffer))) { device->error(E_INVALIDARG); return; }
-    D3D11_BUFFER_DESC desc = {}; buffer->GetDesc(&desc);
-    if (!(desc.BindFlags & D3D11_BIND_INDEX_BUFFER) || offset > desc.ByteWidth
+        || !resource->buffer || !(resource->bufferBindFlags & D3D11_BIND_INDEX_BUFFER)
+        || offset > resource->bufferByteWidth
         || offset % (format == DXGI_FORMAT_R16_UINT ? 2 : 4)) { device->error(E_INVALIDARG); return; }
+    buffer = resource->buffer;
   }
   try {
-    device->context->IASetIndexBuffer(buffer.Get(), format, offset);
-    device->indexBound = buffer.Get() != nullptr;
+    device->context->IASetIndexBuffer(buffer, format, offset);
+    device->indexBound = buffer != nullptr;
   } catch (const std::bad_alloc&) { device->error(E_OUTOFMEMORY); }
     catch (...) { device->error(E_FAIL); }
 }

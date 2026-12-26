@@ -1,6 +1,7 @@
 // Adapted from sunflower2333's native D3D11 adapter (Kancy Joe).
 #include "umd_adapter.h"
 #include "umd_luid.h"
+#include "umd_process_storage.h"
 #include <mutex>
 #include <cstring>
 #include <algorithm>
@@ -8,8 +9,10 @@
 
 namespace {
 using namespace dxvk::umd;
-std::mutex adaptersMutex;
-std::unordered_map<void*, std::shared_ptr<const AdapterIdentity>> adapters;
+ProcessStorage<std::mutex> adaptersMutexLifetime;
+auto& adaptersMutex = adaptersMutexLifetime.get();
+ProcessStorage<std::unordered_map<void*, std::shared_ptr<const AdapterIdentity>>> adaptersLifetime;
+auto& adapters = adaptersLifetime.get();
 uintptr_t nextToken = 1;
 
 auto retain(D3D10DDI_HADAPTER handle) {

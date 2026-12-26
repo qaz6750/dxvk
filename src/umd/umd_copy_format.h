@@ -1,5 +1,6 @@
 #pragma once
 // SPDX-License-Identifier: MIT
+#include <cstdint>
 #include <dxgiformat.h>
 
 namespace dxvk::umd {
@@ -74,6 +75,28 @@ constexpr DXGI_FORMAT copyFormatFamily(DXGI_FORMAT format) {
   }
 }
 
+constexpr uint32_t copyBlockCompressedBytes(DXGI_FORMAT format) {
+  switch (copyFormatFamily(format)) {
+    case DXGI_FORMAT_BC1_TYPELESS:
+    case DXGI_FORMAT_BC4_TYPELESS: return 8;
+    case DXGI_FORMAT_BC2_TYPELESS:
+    case DXGI_FORMAT_BC3_TYPELESS:
+    case DXGI_FORMAT_BC5_TYPELESS:
+    case DXGI_FORMAT_BC6H_TYPELESS:
+    case DXGI_FORMAT_BC7_TYPELESS: return 16;
+    default: return 0;
+  }
+}
+
+constexpr uint32_t copyUncompressedBlockBytes(DXGI_FORMAT format) {
+  switch (copyFormatFamily(format)) {
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+    case DXGI_FORMAT_R32G32_TYPELESS: return 8;
+    case DXGI_FORMAT_R32G32B32A32_TYPELESS: return 16;
+    default: return 0;
+  }
+}
+
 constexpr bool copyFormatsCompatible(DXGI_FORMAT destination, DXGI_FORMAT source) {
   if (copyFormatFamily(destination) == copyFormatFamily(source)) return true;
   // The D3D10.1/11 format-conversion exception reinterprets a shared-exponent
@@ -81,8 +104,15 @@ constexpr bool copyFormatsCompatible(DXGI_FORMAT destination, DXGI_FORMAT source
   const auto integer32 = [](DXGI_FORMAT format) {
     return format == DXGI_FORMAT_R32_UINT || format == DXGI_FORMAT_R32_SINT;
   };
-  return (destination == DXGI_FORMAT_R9G9B9E5_SHAREDEXP && integer32(source))
-      || (source == DXGI_FORMAT_R9G9B9E5_SHAREDEXP && integer32(destination));
+  if ((destination == DXGI_FORMAT_R9G9B9E5_SHAREDEXP && integer32(source))
+      || (source == DXGI_FORMAT_R9G9B9E5_SHAREDEXP && integer32(destination)))
+    return true;
+  // D3D10.1/11 allow bit-preserving copies between 64/128-bit block-compressed
+  // formats and equal-width uncompressed formats.
+  const uint32_t dstBc = copyBlockCompressedBytes(destination);
+  const uint32_t srcBc = copyBlockCompressedBytes(source);
+  return (dstBc && dstBc == copyUncompressedBlockBytes(source))
+      || (srcBc && srcBc == copyUncompressedBlockBytes(destination));
 }
 
 }

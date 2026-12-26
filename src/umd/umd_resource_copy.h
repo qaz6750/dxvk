@@ -35,7 +35,14 @@ inline bool resourceCopyCompatible(ID3D11Resource* destination, ID3D11Resource* 
     if (FAILED(destination->QueryInterface(IID_PPV_ARGS(&dst)))
         || FAILED(source->QueryInterface(IID_PPV_ARGS(&src)))) return false;
     D3D11_TEXTURE2D_DESC d{}, s{}; dst->GetDesc(&d); src->GetDesc(&s);
-    return d.Usage != D3D11_USAGE_IMMUTABLE && d.Width == s.Width && d.Height == s.Height
+    const bool dstBc = copyBlockCompressedBytes(d.Format) != 0;
+    const bool srcBc = copyBlockCompressedBytes(s.Format) != 0;
+    const auto units = [](UINT v, bool bc) { return bc ? (v / 4u + (v % 4u != 0u)) : v; };
+    const bool dimsMatch = dstBc == srcBc
+      ? (d.Width == s.Width && d.Height == s.Height)
+      : (units(d.Width, dstBc) == units(s.Width, srcBc)
+        && units(d.Height, dstBc) == units(s.Height, srcBc));
+    return d.Usage != D3D11_USAGE_IMMUTABLE && dimsMatch
       && d.MipLevels == s.MipLevels && d.ArraySize == s.ArraySize
       && d.SampleDesc.Count == s.SampleDesc.Count
       && (d.SampleDesc.Count == 1 || d.SampleDesc.Quality == s.SampleDesc.Quality)

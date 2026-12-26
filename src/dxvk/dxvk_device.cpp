@@ -716,7 +716,14 @@ namespace dxvk {
 
     applyTristate(tilerMode, m_options.tilerMode);
     hints.preferRenderPassOps = tilerMode;
+    // Windows Turnip uses software KeFlushIoBuffers per submit for HOST_CACHED
+    // BOs because VCM lacks hardware IO coherency. Reserve HOST_CACHED for
+    // explicit readback allocations instead of promoting every mapped pool.
+#ifdef _WIN32
+    hints.preferCachedMemory = tilerMode && !m_adapter->matchesDriver(VK_DRIVER_ID_MESA_TURNIP);
+#else
     hints.preferCachedMemory = tilerMode;
+#endif
 
     // Compute-based mip generation has some potential for performance
     // regressions or driver issues. Just enable it on RADV (GFX10+) for

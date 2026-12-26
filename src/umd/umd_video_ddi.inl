@@ -49,12 +49,18 @@ struct VideoProcessorOutputView : Child {
   bool retired = false;
 };
 
-dxvk::umd::PrivateChildren<DecoderView, dxvk::umd::RuntimeService> decoderViews;
-dxvk::umd::PrivateChildren<VideoDecoder, dxvk::umd::RuntimeService> decoders;
-dxvk::umd::PrivateChildren<VideoProcessorInputView, dxvk::umd::RuntimeService> vpInputViews;
-dxvk::umd::PrivateChildren<VideoProcessorOutputView, dxvk::umd::RuntimeService> vpOutputViews;
-dxvk::umd::PrivateChildren<VideoProcessor, dxvk::umd::RuntimeService> videoProcessors;
-dxvk::umd::PrivateChildren<VideoProcessorEnum, dxvk::umd::RuntimeService> vpEnums;
+dxvk::umd::ProcessStorage<dxvk::umd::PrivateChildren<DecoderView, dxvk::umd::RuntimeService>> decoderViewsLifetime;
+auto& decoderViews = decoderViewsLifetime.get();
+dxvk::umd::ProcessStorage<dxvk::umd::PrivateChildren<VideoDecoder, dxvk::umd::RuntimeService>> decodersLifetime;
+auto& decoders = decodersLifetime.get();
+dxvk::umd::ProcessStorage<dxvk::umd::PrivateChildren<VideoProcessorInputView, dxvk::umd::RuntimeService>> vpInputViewsLifetime;
+auto& vpInputViews = vpInputViewsLifetime.get();
+dxvk::umd::ProcessStorage<dxvk::umd::PrivateChildren<VideoProcessorOutputView, dxvk::umd::RuntimeService>> vpOutputViewsLifetime;
+auto& vpOutputViews = vpOutputViewsLifetime.get();
+dxvk::umd::ProcessStorage<dxvk::umd::PrivateChildren<VideoProcessor, dxvk::umd::RuntimeService>> videoProcessorsLifetime;
+auto& videoProcessors = videoProcessorsLifetime.get();
+dxvk::umd::ProcessStorage<dxvk::umd::PrivateChildren<VideoProcessorEnum, dxvk::umd::RuntimeService>> vpEnumsLifetime;
+auto& vpEnums = vpEnumsLifetime.get();
 
 constexpr D3D11_1DDI_VIDEO_DECODER_BUFFER_TYPE decodeBufferTypes[] = {
   D3D11_1DDI_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS,

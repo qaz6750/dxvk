@@ -14,6 +14,11 @@ struct ShaderIo11 {
   ShaderScalar scalar = ShaderScalar::Unknown;
   uint32_t stream = 0;
   uint32_t semanticIndex = UINT32_MAX;
+  bool operator==(const ShaderIo11& other) const noexcept {
+    return systemValue == other.systemValue && registerIndex == other.registerIndex
+      && mask == other.mask && scalar == other.scalar
+      && stream == other.stream && semanticIndex == other.semanticIndex;
+  }
 };
 struct ShaderInterface11 {
   uint32_t first = 0;

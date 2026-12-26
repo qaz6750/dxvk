@@ -708,7 +708,10 @@ HRESULT RuntimeMemory::transferImage(RuntimeAllocation& out, ID3D11DeviceContext
     if (!available() || !out.handle()) return DXGI_ERROR_DEVICE_REMOVED;
     if (hr != S_OK) return hr;
     if (out.handle() != allocation) return DXGI_ERROR_WAS_STILL_DRAWING;
-    if (gpuPublish && !copying && out.surface->layout.format == 21 && region.keep.empty()) {
+    if (gpuPublish && !copying
+        && (out.surface->layout.format == 21 || out.surface->layout.format == 22
+            || out.surface->layout.format == 32)
+        && region.keep.empty()) {
       const HRESULT copied = publishGpu(out, context, image, out.clip(region.bounds));
       if (copied != S_FALSE) return copied;
     }

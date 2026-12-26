@@ -69,7 +69,14 @@ HRESULT createResourceData11(Device* device, const D3D11DDIARG_CREATERESOURCE* a
       desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE;
     }
     ComPtr<ID3D11Buffer> buffer;
-    hr = device->backend->CreateBuffer(&desc, data, &buffer); resource->backend = buffer;
+    hr = device->backend->CreateBuffer(&desc, data, &buffer);
+    if (hr == S_OK && buffer) {
+      resource->buffer = buffer.Get();
+      resource->bufferByteWidth = desc.ByteWidth;
+      resource->bufferBindFlags = desc.BindFlags;
+      resource->bufferMiscFlags = desc.MiscFlags;
+    }
+    resource->backend = buffer;
   } else {
     constexpr UINT bufferFlags = D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS
       | D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS | D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
@@ -397,25 +404,27 @@ void APIENTRY dispatch(D3D10DDI_HDEVICE h, UINT x, UINT y, UINT z) {
   if (computeReady(device)) device->context->Dispatch(x, y, z);
 }
 bool indirectBuffer(Device* device, D3D10DDI_HRESOURCE resource, UINT offset, UINT bytes,
-    ComPtr<ID3D11Buffer>& output) {
-  if (!owned(device, get(resource))) return false;
-  if (FAILED(get(resource)->backend.As(&output))) { device->error(E_INVALIDARG); return false; }
-  D3D11_BUFFER_DESC info = {}; output->GetDesc(&info);
-  if (!(info.MiscFlags & D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS) || offset % 4
-      || offset > info.ByteWidth || bytes > info.ByteWidth - offset) { device->error(E_INVALIDARG); return false; }
+    ID3D11Buffer*& output) {
+  auto object = get(resource);
+  if (!owned(device, object)) return false;
+  if (!object->buffer || !(object->bufferMiscFlags & D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS) || offset % 4
+      || offset > object->bufferByteWidth || bytes > object->bufferByteWidth - offset) {
+    device->error(E_INVALIDARG); return false;
+  }
+  output = object->buffer;
   return true;
 }
 void APIENTRY dispatchIndirect(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE resource, UINT offset) {
-  auto device = get(h); ComPtr<ID3D11Buffer> buffer;
-  if (indirectBuffer(device, resource, offset, 12, buffer) && computeReady(device)) device->context->DispatchIndirect(buffer.Get(), offset);
+  auto device = get(h); ID3D11Buffer* buffer = nullptr;
+  if (indirectBuffer(device, resource, offset, 12, buffer) && computeReady(device)) device->context->DispatchIndirect(buffer, offset);
 }
 void APIENTRY drawInstancedIndirect(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE resource, UINT offset) {
-  auto device = get(h); ComPtr<ID3D11Buffer> buffer;
-  if (indirectBuffer(device, resource, offset, 16, buffer) && drawReady(device)) device->context->DrawInstancedIndirect(buffer.Get(), offset);
+  auto device = get(h); ID3D11Buffer* buffer = nullptr;
+  if (indirectBuffer(device, resource, offset, 16, buffer) && drawReady(device)) device->context->DrawInstancedIndirect(buffer, offset);
 }
 void APIENTRY drawIndexedInstancedIndirect(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE resource, UINT offset) {
-  auto device = get(h); ComPtr<ID3D11Buffer> buffer;
-  if (indirectBuffer(device, resource, offset, 20, buffer) && drawReady(device, true)) device->context->DrawIndexedInstancedIndirect(buffer.Get(), offset);
+  auto device = get(h); ID3D11Buffer* buffer = nullptr;
+  if (indirectBuffer(device, resource, offset, 20, buffer) && drawReady(device, true)) device->context->DrawIndexedInstancedIndirect(buffer, offset);
 }
 void APIENTRY copyStructureCount(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE resource, UINT offset,
     D3D11DDI_HUNORDEREDACCESSVIEW object) {

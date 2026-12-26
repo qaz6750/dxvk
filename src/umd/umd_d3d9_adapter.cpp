@@ -1,6 +1,7 @@
 // Adapted from sunflower2333's native DXVK D3D9 driver (Kancy Joe).
 #include "umd_d3d9_adapter.h"
 #include "umd_luid.h"
+#include "umd_process_storage.h"
 #include "umd_d3d9_video.h"
 #include "../d3d9/d3d9_caps.h"
 #include <cstring>
@@ -8,8 +9,10 @@
 #include <unordered_map>
 
 namespace {
-std::mutex adaptersMutex;
-std::unordered_map<HANDLE, dxvk::umd::Adapter9> adapters;
+dxvk::umd::ProcessStorage<std::mutex> adaptersMutexLifetime;
+auto& adaptersMutex = adaptersMutexLifetime.get();
+dxvk::umd::ProcessStorage<std::unordered_map<HANDLE, dxvk::umd::Adapter9>> adaptersLifetime;
+auto& adapters = adaptersLifetime.get();
 uintptr_t nextAdapter = 1;
 
 // Native D3D9 DDI capability profile backed by DXVK: SM 3.0, 4-MRT, 32-bit

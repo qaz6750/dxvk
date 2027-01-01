@@ -1,5 +1,7 @@
 #include <algorithm>
 
+#include <dxbc/dxbc_interface.h>
+
 #include "d3d11_context.h"
 #include "d3d11_context_def.h"
 #include "d3d11_context_imm.h"
@@ -5926,6 +5928,126 @@ namespace dxvk {
     }
 
     return true;
+  }
+
+
+  template<typename ContextType>
+  void D3D11CommonContext<ContextType>::SetShaderWithRawInstances(
+          UINT                              Stage,
+          ID3D11DeviceChild*                pShader,
+          UINT                              Count,
+    const D3D11InstanceData*                pInstances) {
+    D3D10DeviceLock lock = LockContext();
+
+    D3D11ShaderType shaderStage = D3D11ShaderType::eVertex;
+    const D3D11CommonShader* commonShader = nullptr;
+
+    switch (Stage) {
+      case 0u: {
+        auto* shader = static_cast<D3D11VertexShader*>(pShader);
+        shaderStage = D3D11ShaderType::eVertex;
+        commonShader = shader ? shader->GetCommonShader() : nullptr;
+        if (m_state.vs != shader) {
+          m_state.vs = shader;
+          BindShader<D3D11ShaderType::eVertex>(commonShader);
+        }
+      } break;
+      case 1u: {
+        auto* shader = static_cast<D3D11PixelShader*>(pShader);
+        shaderStage = D3D11ShaderType::ePixel;
+        commonShader = shader ? shader->GetCommonShader() : nullptr;
+        if (m_state.ps != shader) {
+          m_state.ps = shader;
+          BindShader<D3D11ShaderType::ePixel>(commonShader);
+        }
+      } break;
+      case 2u: {
+        auto* shader = static_cast<D3D11GeometryShader*>(pShader);
+        shaderStage = D3D11ShaderType::eGeometry;
+        commonShader = shader ? shader->GetCommonShader() : nullptr;
+        if (m_state.gs != shader) {
+          m_state.gs = shader;
+          BindShader<D3D11ShaderType::eGeometry>(commonShader);
+        }
+      } break;
+      case 3u: {
+        auto* shader = static_cast<D3D11HullShader*>(pShader);
+        shaderStage = D3D11ShaderType::eHull;
+        commonShader = shader ? shader->GetCommonShader() : nullptr;
+        if (m_state.hs != shader) {
+          m_state.hs = shader;
+          BindShader<D3D11ShaderType::eHull>(commonShader);
+        }
+      } break;
+      case 4u: {
+        auto* shader = static_cast<D3D11DomainShader*>(pShader);
+        shaderStage = D3D11ShaderType::eDomain;
+        commonShader = shader ? shader->GetCommonShader() : nullptr;
+        if (m_state.ds != shader) {
+          m_state.ds = shader;
+          BindShader<D3D11ShaderType::eDomain>(commonShader);
+        }
+      } break;
+      case 5u: {
+        auto* shader = static_cast<D3D11ComputeShader*>(pShader);
+        shaderStage = D3D11ShaderType::eCompute;
+        commonShader = shader ? shader->GetCommonShader() : nullptr;
+        if (m_state.cs != shader) {
+          m_state.cs = shader;
+          BindShader<D3D11ShaderType::eCompute>(commonShader);
+        }
+      } break;
+      default:
+        return;
+    }
+
+    auto& state = m_state.instances[shaderStage];
+    uint32_t activeCount = (commonShader && pInstances)
+      ? std::min<uint32_t>(Count, D3D11ClassInstanceState::MaxInstances)
+      : 0u;
+
+    if (!activeCount && !state.instanceCount)
+      return;
+
+    for (uint32_t i = 0u; i < state.instanceCount; i++)
+      state.instances[i] = nullptr;
+
+    state.instanceCount = activeCount;
+    uint32_t slotId = D3D11ShaderResourceMapping::computeCbvBinding(shaderStage,
+      D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT + 1u);
+
+    if (activeCount) {
+      auto buffer = AllocInstanceDataBuffer(shaderStage);
+      auto slice = buffer->allocateStorage();
+      auto* data = reinterpret_cast<D3D11InstanceData*>(slice->mapPtr());
+      dxbc_spv::dxbc::InstanceData defaultData = { };
+
+      for (uint32_t i = 0u; i < D3D11ClassInstanceState::MaxInstances; i++) {
+        if (i < activeCount) {
+          data[i] = pInstances[i];
+        } else {
+          data[i].data = defaultData.data;
+          data[i].functionTable = defaultData.functionTable;
+        }
+      }
+
+      EmitCs([
+        cSlotId = slotId,
+        cStage  = GetShaderStage(shaderStage),
+        cBuffer = std::move(buffer),
+        cSlice  = std::move(slice)
+      ] (DxvkContext* ctx) mutable {
+        ctx->invalidateBuffer(cBuffer, Forwarder::move(cSlice));
+        ctx->bindUniformBuffer(cStage, cSlotId, DxvkBufferSlice(Forwarder::move(cBuffer)));
+      });
+    } else {
+      EmitCs([
+        cSlotId = slotId,
+        cStage  = GetShaderStage(shaderStage)
+      ] (DxvkContext* ctx) mutable {
+        ctx->bindUniformBuffer(cStage, cSlotId, DxvkBufferSlice());
+      });
+    }
   }
 
 

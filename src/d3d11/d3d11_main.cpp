@@ -5,6 +5,10 @@
 #include "../dxvk/dxvk_instance.h"
 #include "../dxvk/dxvk_shader_cache.h"
 
+#include <dxbc/dxbc_interface.h>
+
+#include "d3d11_context_def.h"
+#include "d3d11_context_imm.h"
 #include "d3d11_device.h"
 #include "d3d11_enums.h"
 #include "d3d11_interop.h"
@@ -103,6 +107,56 @@ extern "C" {
         };
       }
       dxvkDevice->setExternalShaderCache(external);
+      return S_OK;
+    } catch (const std::bad_alloc&) {
+      return E_OUTOFMEMORY;
+    } catch (...) {
+      return E_FAIL;
+    }
+  }
+
+  struct QcdxShaderInstance {
+    UINT32 cbvOffset;
+    UINT32 cbvIndex;
+    UINT32 samplerOffset;
+    UINT32 srvOffset;
+    UINT32 functionTable;
+  };
+
+  __declspec(dllexport) HRESULT WINAPI QcdxSetShaderWithInterfaces(
+          ID3D11DeviceContext* context,
+          UINT stage,
+          ID3D11DeviceChild* shader,
+          UINT count,
+    const QcdxShaderInstance* instances) {
+    if (!context || stage > 5u || (count && !instances) ||
+        count > D3D11ClassInstanceState::MaxInstances)
+      return E_INVALIDARG;
+    try {
+      Com<ID3D11VkExtContext> ext;
+      if (FAILED(context->QueryInterface(__uuidof(ID3D11VkExtContext),
+          reinterpret_cast<void**>(&ext))))
+        return E_INVALIDARG;
+
+      std::array<D3D11InstanceData, D3D11ClassInstanceState::MaxInstances> encoded = { };
+      for (UINT i = 0u; i < count; i++) {
+        dxbc_spv::dxbc::InstanceData inst(
+          instances[i].cbvIndex,
+          instances[i].cbvOffset,
+          instances[i].srvOffset,
+          instances[i].samplerOffset,
+          instances[i].functionTable);
+        encoded[i].data = inst.data;
+        encoded[i].functionTable = inst.functionTable;
+      }
+
+      if (context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE) {
+        static_cast<D3D11ImmediateContext*>(context)->SetShaderWithRawInstances(
+          stage, shader, count, count ? encoded.data() : nullptr);
+      } else {
+        static_cast<D3D11DeferredContext*>(context)->SetShaderWithRawInstances(
+          stage, shader, count, count ? encoded.data() : nullptr);
+      }
       return S_OK;
     } catch (const std::bad_alloc&) {
       return E_OUTOFMEMORY;

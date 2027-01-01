@@ -756,6 +756,12 @@ namespace dxvk {
       const void*                             pSourceTileData,
             UINT                              Flags);
 
+    void SetShaderWithRawInstances(
+            UINT                              Stage,
+            ID3D11DeviceChild*                pShader,
+            UINT                              Count,
+      const D3D11InstanceData*                pInstances);
+
     BOOL STDMETHODCALLTYPE IsAnnotationEnabled();
 
     void STDMETHODCALLTYPE SetMarkerInt(

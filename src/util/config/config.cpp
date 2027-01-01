@@ -98,15 +98,17 @@ namespace dxvk {
      * format to result in 128 on AMD and 127 on  *
      * Nvidia. We assume that the Vulkan drivers  *
      * match the clear behaviour of D3D11.        *
-     * Intel needs to match the AMD result        */
+     * Intel and Turnip needs to match AMD        */
     { R"(\\(farcry3|fc3_blooddragon)_d3d11\.exe$)", {{
       { "dxgi.hideNvidiaGpu",              "False" },
       { "dxgi.hideIntelGpu",                "True" },
+      { "dxgi.hideQualcommGpu",             "True" },
     }} },
     /* Far Cry 4 and Primal: Same as Far Cry 3    */
     { R"(\\(FarCry4|FCPrimal)\.exe$)", {{
       { "dxgi.hideNvidiaGpu",              "False" },
       { "dxgi.hideIntelGpu",                "True" },
+      { "dxgi.hideQualcommGpu",             "True" },
     }} },
     /* Far Cry 5 and New Dawn: Unsynchronized     *
      * write-after-read in some compute shaders   *
@@ -607,6 +609,12 @@ namespace dxvk {
     /* The game passes incorrect values when      *
      * locking a vertex buffer causing it to      *
      * render "behind" the initial loading screen */
+      { "d3d9.ignoreDefaultBufferLockRange", "True" },
+    }} },
+    /* Halo 2 Vista (Project Cartographer)        *
+     * Passes incorrect values when locking a     *
+     * shared index buffer                        */
+    { R"(\\halo2\.exe$)", {{
       { "d3d9.ignoreDefaultBufferLockRange", "True" },
     }} },
     /* Counter Strike: Global Offensive

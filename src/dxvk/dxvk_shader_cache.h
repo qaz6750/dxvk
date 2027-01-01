@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <functional>
 #include <optional>
 #include <string>
 #include <queue>
@@ -15,6 +16,26 @@
 #include "dxvk_shader_ir.h"
 
 namespace dxvk {
+
+  /**
+   * \brief External shader cache callbacks
+   *
+   * Optional synchronous backend used to store and retrieve serialized
+   * IR shaders through a host-managed cache such as the WDDM 2.2+
+   * runtime shader cache.
+   */
+  struct DxvkExternalShaderCache {
+    std::function<int32_t(
+      const void* key, size_t keyLen,
+      void* value, size_t* valueLen)> getValue;
+    std::function<int32_t(
+      const void* key, size_t keyLen,
+      const void* value, size_t valueLen)> storeValue;
+
+    explicit operator bool() const {
+      return bool(getValue) || bool(storeValue);
+    }
+  };
 
   /**
    * \brief Shader cache
@@ -71,6 +92,29 @@ namespace dxvk {
      * \returns File paths and file names for cache files
      */
     static FilePaths getDefaultFilePaths();
+
+    /**
+     * \brief Looks up a shader through an external cache backend
+     *
+     * \param [in] cache External cache callbacks
+     * \param [in] name Shader name
+     * \param [in] options Shader properties and compile options
+     * \returns Cached shader, or \c nullptr on miss or validation failure
+     */
+    static Rc<DxvkIrShader> lookupExternal(
+      const DxvkExternalShaderCache&    cache,
+      const std::string&                name,
+      const DxvkIrShaderCreateInfo&     options);
+
+    /**
+     * \brief Stores a shader through an external cache backend
+     *
+     * \param [in] cache External cache callbacks
+     * \param [in] shader Shader to serialize and store
+     */
+    static void storeExternal(
+      const DxvkExternalShaderCache&    cache,
+      DxvkIrShader&                     shader);
 
     /**
      * \brief Initializes shader cache
@@ -161,23 +205,9 @@ namespace dxvk {
 
     void freeInstance();
 
-    static bool writeShaderXfbInfo(util::File& stream, const dxbc_spv::ir::IoXfbInfo& xfb);
-
-    static bool writeShaderCreateInfo(util::File& stream, const DxvkIrShaderCreateInfo& createInfo);
-
-    static bool writeShaderLayout(util::File& stream, const DxvkPipelineLayoutBuilder& layout);
-
-    static bool writeShaderIo(util::File& stream, const DxvkShaderIo& io);
-
-    static bool writeShaderMetadata(util::File& stream, const DxvkShaderMetadata& metadata);
-
     static std::optional<LutEntry> writeShaderBinary(util::File& stream, DxvkIrShader& shader);
 
     static bool writeHeader(util::File& stream, const LutHeader& header);
-
-    static bool readShaderIo(util::File& stream, size_t& offset, DxvkShaderIo& io);
-
-    static bool readShaderXfbInfo(util::File& stream, size_t& offset, dxbc_spv::ir::IoXfbInfo& xfb);
 
     static bool readShaderLutKey(util::File& stream, size_t& offset, LutKey& key);
 
@@ -185,34 +215,43 @@ namespace dxvk {
 
     static bool readShaderLayout(util::File& stream, size_t& offset, DxvkPipelineLayoutBuilder& layout);
 
-    static bool writeBytes(util::File& stream, const char* data, size_t size) {
+    template<typename Stream>
+    static bool writeBytes(Stream& stream, const char* data, size_t size) {
       return stream.append(size, data);
     }
 
-    static bool writeBytes(util::File& stream, const uint8_t* data, size_t size) {
+    template<typename Stream>
+    static bool writeBytes(Stream& stream, const uint8_t* data, size_t size) {
       return writeBytes(stream, reinterpret_cast<const char*>(data), size);
     }
 
-    static bool writeString(util::File& stream, const std::string& string) {
+    template<typename Stream>
+    static bool writeString(Stream& stream, const std::string& string) {
+      if (string.size() > UINT16_MAX)
+        return false;
       return write(stream, uint16_t(string.size())) && writeBytes(stream, string.data(), string.size());
     }
 
-    template<typename T, std::enable_if_t<std::is_trivially_copyable_v<T>, bool> = true>
-    static bool write(util::File& stream, const T& data) {
+    template<typename Stream, typename T, std::enable_if_t<std::is_trivially_copyable_v<T>, bool> = true>
+    static bool write(Stream& stream, const T& data) {
       return writeBytes(stream, reinterpret_cast<const char*>(&data), sizeof(data));
     }
 
-    static bool readBytes(util::File& stream, char* data, size_t& offset, size_t size) {
+    template<typename Stream>
+    static bool readBytes(Stream& stream, char* data, size_t& offset, size_t size) {
       bool result = stream.read(offset, size, data);
-      offset += size;
+      if (result)
+        offset += size;
       return result;
     }
 
-    static bool readBytes(util::File& stream, uint8_t* data, size_t& offset, size_t size) {
+    template<typename Stream>
+    static bool readBytes(Stream& stream, uint8_t* data, size_t& offset, size_t size) {
       return readBytes(stream, reinterpret_cast<char*>(data), offset, size);
     }
 
-    static bool readString(util::File& stream, size_t& offset, std::string& string) {
+    template<typename Stream>
+    static bool readString(Stream& stream, size_t& offset, std::string& string) {
       uint16_t len = 0u;
 
       if (!read(stream, offset, len))
@@ -222,10 +261,37 @@ namespace dxvk {
       return readBytes(stream, string.data(), offset, len);
     }
 
-    template<typename T, std::enable_if_t<std::is_trivially_copyable_v<T>, bool> = true>
-    static bool read(util::File& stream, size_t& offset, T& data) {
+    template<typename Stream, typename T, std::enable_if_t<std::is_trivially_copyable_v<T>, bool> = true>
+    static bool read(Stream& stream, size_t& offset, T& data) {
       return readBytes(stream, reinterpret_cast<char*>(&data), offset, sizeof(data));
     }
+
+    template<typename Stream>
+    static bool writeShaderXfbInfo(Stream& stream, const dxbc_spv::ir::IoXfbInfo& xfb);
+
+    template<typename Stream>
+    static bool writeShaderCreateInfo(Stream& stream, const DxvkIrShaderCreateInfo& createInfo);
+
+    template<typename Stream>
+    static bool writeShaderLayout(Stream& stream, const DxvkPipelineLayoutBuilder& layout);
+
+    template<typename Stream>
+    static bool writeShaderIo(Stream& stream, const DxvkShaderIo& io);
+
+    template<typename Stream>
+    static bool writeShaderMetadata(Stream& stream, const DxvkShaderMetadata& metadata);
+
+    template<typename Stream>
+    static bool readShaderIo(Stream& stream, size_t& offset, DxvkShaderIo& io);
+
+    template<typename Stream>
+    static bool readShaderXfbInfo(Stream& stream, size_t& offset, dxbc_spv::ir::IoXfbInfo& xfb);
+
+    template<typename Stream>
+    static bool readShaderMetadataT(Stream& stream, size_t& offset, DxvkShaderMetadata& metadata);
+
+    template<typename Stream>
+    static bool readShaderLayoutT(Stream& stream, size_t& offset, DxvkPipelineLayoutBuilder& layout);
 
   };
 

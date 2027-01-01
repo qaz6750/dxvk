@@ -3,6 +3,7 @@
 #include "../dxgi/dxgi_adapter.h"
 
 #include "../dxvk/dxvk_instance.h"
+#include "../dxvk/dxvk_shader_cache.h"
 
 #include "d3d11_device.h"
 #include "d3d11_enums.h"
@@ -43,6 +44,68 @@ extern "C" {
     } catch (const DxvkError& error) {
       Logger::err(error.message());
       return DXGI_ERROR_UNSUPPORTED;
+    } catch (...) {
+      return E_FAIL;
+    }
+  }
+
+  struct QcdxShaderCacheCallbacks {
+    UINT32 version;
+    void* context;
+    HRESULT (WINAPI* getValue)(
+      void* context,
+      const void* key, SIZE_T keyLen,
+      void* value, SIZE_T* valueLen);
+    HRESULT (WINAPI* storeValue)(
+      void* context,
+      const void* key, SIZE_T keyLen,
+      const void* value, SIZE_T valueLen);
+  };
+
+  __declspec(dllexport) HRESULT WINAPI QcdxSetDeviceShaderCache(
+          ID3D11Device* device, const QcdxShaderCacheCallbacks* callbacks) {
+    if (!device)
+      return E_INVALIDARG;
+    try {
+      Com<ID3D11VkExtDevice> ext;
+      if (FAILED(device->QueryInterface(__uuidof(ID3D11VkExtDevice),
+          reinterpret_cast<void**>(&ext))))
+        return E_INVALIDARG;
+      auto* d3d11Device = static_cast<D3D11Device*>(device);
+      Rc<DxvkDevice> dxvkDevice = d3d11Device->GetDXVKDevice();
+      if (!dxvkDevice)
+        return E_FAIL;
+      if (!callbacks) {
+        dxvkDevice->setExternalShaderCache({});
+        return S_OK;
+      }
+      if (callbacks->version != 1u)
+        return E_INVALIDARG;
+      DxvkExternalShaderCache external = { };
+      if (callbacks->getValue) {
+        auto context = callbacks->context;
+        auto getValue = callbacks->getValue;
+        external.getValue = [context, getValue](
+            const void* key, size_t keyLen, void* value, size_t* valueLen) -> int32_t {
+          SIZE_T size = valueLen ? *valueLen : 0u;
+          HRESULT status = getValue(context, key, keyLen, value, &size);
+          if (valueLen)
+            *valueLen = size;
+          return int32_t(status);
+        };
+      }
+      if (callbacks->storeValue) {
+        auto context = callbacks->context;
+        auto storeValue = callbacks->storeValue;
+        external.storeValue = [context, storeValue](
+            const void* key, size_t keyLen, const void* value, size_t valueLen) -> int32_t {
+          return int32_t(storeValue(context, key, keyLen, value, valueLen));
+        };
+      }
+      dxvkDevice->setExternalShaderCache(external);
+      return S_OK;
+    } catch (const std::bad_alloc&) {
+      return E_OUTOFMEMORY;
     } catch (...) {
       return E_FAIL;
     }

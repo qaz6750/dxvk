@@ -38,7 +38,10 @@ namespace dxvk {
 
     determineShaderOptions();
 
-    if (!m_disableExtraThreads && env::getEnvVar("DXVK_SHADER_CACHE") != "0" && DxvkShader::getShaderDumpPath().empty())
+    m_shaderCacheEnabled = env::getEnvVar("DXVK_SHADER_CACHE") != "0"
+                        && DxvkShader::getShaderDumpPath().empty();
+
+    if (!m_disableExtraThreads && m_shaderCacheEnabled)
       m_shaderCache = DxvkShaderCache::getInstance();
 
     logBindingModel();
@@ -523,20 +526,46 @@ namespace dxvk {
   }
   
   
+  void DxvkDevice::setExternalShaderCache(
+    const DxvkExternalShaderCache&        cache) {
+    std::lock_guard<dxvk::mutex> lock(m_shaderCacheLock);
+    if (cache)
+      m_externalShaderCache = std::make_unique<DxvkExternalShaderCache>(cache);
+    else
+      m_externalShaderCache.reset();
+  }
+
+
   Rc<DxvkShader> DxvkDevice::createCachedShader(
     const std::string&                    name,
     const DxvkIrShaderCreateInfo&         createInfo,
     const Rc<DxvkIrShaderConverter>&      converter) {
     Rc<DxvkIrShader> shader = nullptr;
 
-    if (m_shaderCache && !converter)
-      shader = m_shaderCache->lookupShader(name, createInfo);
+    if (m_shaderCacheEnabled && !converter) {
+      {
+        std::lock_guard<dxvk::mutex> lock(m_shaderCacheLock);
+        if (m_externalShaderCache)
+          shader = DxvkShaderCache::lookupExternal(*m_externalShaderCache, name, createInfo);
+      }
+
+      if (!shader && m_shaderCache)
+        shader = m_shaderCache->lookupShader(name, createInfo);
+    }
 
     if (!shader && converter) {
       shader = new DxvkIrShader(createInfo, converter);
 
-      if (m_shaderCache)
-        m_shaderCache->addShader(shader);
+      if (m_shaderCacheEnabled) {
+        {
+          std::lock_guard<dxvk::mutex> lock(m_shaderCacheLock);
+          if (m_externalShaderCache)
+            DxvkShaderCache::storeExternal(*m_externalShaderCache, *shader);
+        }
+
+        if (m_shaderCache)
+          m_shaderCache->addShader(shader);
+      }
     }
 
     return shader;

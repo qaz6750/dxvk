@@ -7,6 +7,57 @@
 
 namespace dxvk {
 
+  namespace {
+
+    constexpr std::array<char, 4u> ExternalCacheMagic = { 'D', 'X', 'V', 'K' };
+    constexpr uint32_t ExternalCacheFormatVersion = 1u;
+    constexpr size_t ExternalCacheMaxBytes = 64u * 1024u * 1024u;
+
+    struct ByteBufferStream {
+      std::vector<uint8_t> data;
+
+      bool append(size_t size, const void* bytes) {
+        if (!size)
+          return true;
+        if (!bytes || data.size() > ExternalCacheMaxBytes || size > ExternalCacheMaxBytes - data.size())
+          return false;
+        const auto* begin = static_cast<const uint8_t*>(bytes);
+        data.insert(data.end(), begin, begin + size);
+        return true;
+      }
+
+      bool read(size_t offset, size_t size, void* out) const {
+        if (offset > data.size() || size > data.size() - offset)
+          return false;
+        if (size)
+          std::memcpy(out, data.data() + offset, size);
+        return true;
+      }
+
+      size_t size() const {
+        return data.size();
+      }
+    };
+
+    struct ByteViewStream {
+      const uint8_t* data = nullptr;
+      size_t length = 0u;
+
+      bool read(size_t offset, size_t size, void* out) const {
+        if (offset > length || size > length - offset)
+          return false;
+        if (size)
+          std::memcpy(out, data + offset, size);
+        return true;
+      }
+
+      size_t size() const {
+        return length;
+      }
+    };
+
+  }
+
   DxvkShaderCache::Instance DxvkShaderCache::s_instance;
 
   DxvkShaderCache::DxvkShaderCache()
@@ -247,7 +298,8 @@ namespace dxvk {
   }
 
 
-  bool DxvkShaderCache::writeShaderXfbInfo(util::File& stream, const dxbc_spv::ir::IoXfbInfo& xfb) {
+  template<typename Stream>
+  bool DxvkShaderCache::writeShaderXfbInfo(Stream& stream, const dxbc_spv::ir::IoXfbInfo& xfb) {
     return writeString(stream, xfb.semanticName)
         && write(stream, xfb.semanticIndex)
         && write(stream, xfb.componentMask)
@@ -258,7 +310,8 @@ namespace dxvk {
   }
 
 
-  bool DxvkShaderCache::writeShaderCreateInfo(util::File& stream, const DxvkIrShaderCreateInfo& createInfo) {
+  template<typename Stream>
+  bool DxvkShaderCache::writeShaderCreateInfo(Stream& stream, const DxvkIrShaderCreateInfo& createInfo) {
     bool status = write(stream, createInfo.options)
                && write(stream, createInfo.flatShadingInputs)
                && write(stream, createInfo.rasterizedStream);
@@ -322,7 +375,8 @@ namespace dxvk {
   }
 
 
-  bool DxvkShaderCache::readShaderIo(util::File& stream, size_t& offset, DxvkShaderIo& io) {
+  template<typename Stream>
+  bool DxvkShaderCache::readShaderIo(Stream& stream, size_t& offset, DxvkShaderIo& io) {
     uint8_t varCount = 0u;
 
     if (!read(stream, offset, varCount))
@@ -347,7 +401,8 @@ namespace dxvk {
   }
 
 
-  bool DxvkShaderCache::readShaderMetadata(util::File& stream, size_t& offset, DxvkShaderMetadata& metadata) {
+  template<typename Stream>
+  bool DxvkShaderCache::readShaderMetadataT(Stream& stream, size_t& offset, DxvkShaderMetadata& metadata) {
     bool status = read(stream, offset, metadata.stage)
                && read(stream, offset, metadata.flags)
                && read(stream, offset, metadata.specConstantMask)
@@ -366,7 +421,13 @@ namespace dxvk {
   }
 
 
-  bool DxvkShaderCache::readShaderLayout(util::File& stream, size_t& offset, DxvkPipelineLayoutBuilder& layout) {
+  bool DxvkShaderCache::readShaderMetadata(util::File& stream, size_t& offset, DxvkShaderMetadata& metadata) {
+    return readShaderMetadataT(stream, offset, metadata);
+  }
+
+
+  template<typename Stream>
+  bool DxvkShaderCache::readShaderLayoutT(Stream& stream, size_t& offset, DxvkPipelineLayoutBuilder& layout) {
     VkShaderStageFlags stageMask = { };
 
     if (!read(stream, offset, stageMask))
@@ -438,7 +499,13 @@ namespace dxvk {
   }
 
 
-  bool DxvkShaderCache::readShaderXfbInfo(util::File& stream, size_t& offset, dxbc_spv::ir::IoXfbInfo& xfb) {
+  bool DxvkShaderCache::readShaderLayout(util::File& stream, size_t& offset, DxvkPipelineLayoutBuilder& layout) {
+    return readShaderLayoutT(stream, offset, layout);
+  }
+
+
+  template<typename Stream>
+  bool DxvkShaderCache::readShaderXfbInfo(Stream& stream, size_t& offset, dxbc_spv::ir::IoXfbInfo& xfb) {
     return readString(stream, offset, xfb.semanticName)
         && read(stream, offset, xfb.semanticIndex)
         && read(stream, offset, xfb.componentMask)
@@ -446,7 +513,7 @@ namespace dxvk {
         && read(stream, offset, xfb.buffer)
         && read(stream, offset, xfb.offset)
         && read(stream, offset, xfb.stride);
- }
+  }
 
 
   bool DxvkShaderCache::readShaderLutKey(util::File& stream, size_t& offset, LutKey& key) {
@@ -519,7 +586,8 @@ namespace dxvk {
   }
 
 
-  bool DxvkShaderCache::writeShaderLayout(util::File& stream, const DxvkPipelineLayoutBuilder& layout) {
+  template<typename Stream>
+  bool DxvkShaderCache::writeShaderLayout(Stream& stream, const DxvkPipelineLayoutBuilder& layout) {
     bool status = write(stream, layout.getStageMask())
                && write(stream, layout.getPushDataMask());
 
@@ -546,7 +614,11 @@ namespace dxvk {
   }
 
 
-  bool DxvkShaderCache::writeShaderIo(util::File& stream, const DxvkShaderIo& io) {
+  template<typename Stream>
+  bool DxvkShaderCache::writeShaderIo(Stream& stream, const DxvkShaderIo& io) {
+    if (io.getVarCount() > UINT8_MAX)
+      return false;
+
     bool status = write(stream, uint8_t(io.getVarCount()));
 
     for (uint32_t i = 0u; i < io.getVarCount(); i++) {
@@ -565,7 +637,8 @@ namespace dxvk {
   }
 
 
-  bool DxvkShaderCache::writeShaderMetadata(util::File& stream, const DxvkShaderMetadata& metadata) {
+  template<typename Stream>
+  bool DxvkShaderCache::writeShaderMetadata(Stream& stream, const DxvkShaderMetadata& metadata) {
     bool status = write(stream, metadata.stage)
                && write(stream, metadata.flags)
                && write(stream, metadata.specConstantMask)
@@ -665,6 +738,113 @@ namespace dxvk {
     paths.lutFile = baseName + ".dxvk.lut";
     paths.binFile = baseName + ".dxvk.bin";
     return paths;
+  }
+
+
+  Rc<DxvkIrShader> DxvkShaderCache::lookupExternal(
+    const DxvkExternalShaderCache&    cache,
+    const std::string&                name,
+    const DxvkIrShaderCreateInfo&     options) {
+    if (!cache.getValue)
+      return nullptr;
+
+    ByteBufferStream keyStream;
+    if (!writeString(keyStream, name) || !writeShaderCreateInfo(keyStream, options))
+      return nullptr;
+
+    size_t valueLen = 0u;
+    int32_t status = cache.getValue(
+      keyStream.data.data(), keyStream.data.size(), nullptr, &valueLen);
+    if (status != 0 || !valueLen || valueLen > ExternalCacheMaxBytes)
+      return nullptr;
+
+    std::vector<uint8_t> value(valueLen);
+    status = cache.getValue(
+      keyStream.data.data(), keyStream.data.size(), value.data(), &valueLen);
+    if (status != 0 || !valueLen || valueLen > value.size())
+      return nullptr;
+
+    ByteViewStream stream { value.data(), valueLen };
+    size_t offset = 0u;
+    std::array<char, 4u> magic = { };
+    uint32_t formatVersion = 0u;
+    std::string versionString;
+    uint32_t binarySize = 0u;
+    uint64_t checksum = 0u;
+
+    if (!readBytes(stream, magic.data(), offset, magic.size())
+     || magic != ExternalCacheMagic
+     || !read(stream, offset, formatVersion)
+     || formatVersion != ExternalCacheFormatVersion
+     || !readString(stream, offset, versionString)
+     || versionString != DXVK_VERSION
+     || !read(stream, offset, binarySize)
+     || !read(stream, offset, checksum)
+     || !binarySize
+     || binarySize > stream.size() - offset) {
+      Logger::warn(str::format("Ignoring invalid runtime shader cache entry: ", name));
+      return nullptr;
+    }
+
+    std::vector<uint8_t> ir(binarySize);
+    if (!readBytes(stream, ir.data(), offset, binarySize))
+      return nullptr;
+
+    if (checksum != bit::fnv1a_hash(ir.data(), ir.size())) {
+      Logger::warn(str::format("Checksum mismatch for runtime cached shader: ", name));
+      return nullptr;
+    }
+
+    DxvkShaderMetadata metadata;
+    if (!readShaderMetadataT(stream, offset, metadata))
+      return nullptr;
+
+    DxvkPipelineLayoutBuilder layout;
+    if (!readShaderLayoutT(stream, offset, layout))
+      return nullptr;
+
+    if (offset != stream.size()) {
+      Logger::warn(str::format("Trailing bytes in runtime shader cache entry: ", name));
+      return nullptr;
+    }
+
+    return new DxvkIrShader(name, options, std::move(metadata), std::move(layout), std::move(ir));
+  }
+
+
+  void DxvkShaderCache::storeExternal(
+    const DxvkExternalShaderCache&    cache,
+    DxvkIrShader&                     shader) {
+    if (!cache.storeValue)
+      return;
+
+    const auto& name = shader.debugName();
+    const auto& createInfo = shader.getShaderCreateInfo();
+    ByteBufferStream keyStream;
+    if (!writeString(keyStream, name) || !writeShaderCreateInfo(keyStream, createInfo))
+      return;
+
+    auto [data, size] = shader.getSerializedIr();
+    if (!data || !size || size > UINT32_MAX)
+      return;
+
+    ByteBufferStream valueStream;
+    const std::string versionString(DXVK_VERSION);
+    const uint64_t checksum = bit::fnv1a_hash(data, size);
+
+    if (!writeBytes(valueStream, ExternalCacheMagic.data(), ExternalCacheMagic.size())
+     || !write(valueStream, ExternalCacheFormatVersion)
+     || !writeString(valueStream, versionString)
+     || !write(valueStream, uint32_t(size))
+     || !write(valueStream, checksum)
+     || !writeBytes(valueStream, data, size)
+     || !writeShaderMetadata(valueStream, shader.getShaderMetadata())
+     || !writeShaderLayout(valueStream, shader.getLayout()))
+      return;
+
+    cache.storeValue(
+      keyStream.data.data(), keyStream.data.size(),
+      valueStream.data.data(), valueStream.data.size());
   }
 
 

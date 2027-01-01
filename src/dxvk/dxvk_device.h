@@ -29,6 +29,7 @@ namespace dxvk {
   
   class DxvkInstance;
   class DxvkShaderCache;
+  struct DxvkExternalShaderCache;
 
   class DxvkIrShader;
   class DxvkIrShaderConverter;
@@ -524,6 +525,14 @@ namespace dxvk {
       const Rc<DxvkIrShaderConverter>&      converter);
 
     /**
+     * \brief Sets or clears the external shader cache callbacks
+     *
+     * \param [in] cache Callback table; empty clears the active backend.
+     */
+    void setExternalShaderCache(
+      const DxvkExternalShaderCache&        cache);
+
+    /**
      * \brief Imports a buffer
      *
      * \param [in] createInfo Buffer create info
@@ -776,6 +785,9 @@ namespace dxvk {
 
     DxvkSubmissionQueue         m_submissionQueue;
 
+    dxvk::mutex                 m_shaderCacheLock;
+    std::unique_ptr<DxvkExternalShaderCache> m_externalShaderCache;
+    bool                        m_shaderCacheEnabled = false;
     Rc<DxvkShaderCache>         m_shaderCache;
 
     DxvkDevicePerfHints getPerfHints();

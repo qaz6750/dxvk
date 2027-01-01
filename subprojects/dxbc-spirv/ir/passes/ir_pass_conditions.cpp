@@ -304,7 +304,7 @@ SsaDef ConditionPass::evaluateOp(const Op& expr, size_t count, const Condition* 
 
 
 SsaDef ConditionPass::rewriteOp(const Op& base, const Op& expr, size_t count, const Condition* conditions, size_t depth) {
-  if (!canOptimizeOp(expr))
+  if (!expr || !canOptimizeOp(expr))
     return expr.getDef();
 
   auto def = evaluateOp(expr, count, conditions, depth);
@@ -325,6 +325,8 @@ SsaDef ConditionPass::rewriteOp(const Op& base, const Op& expr, size_t count, co
 
   for (uint32_t i = 0u; i < expr.getFirstLiteralOperandIndex(); i++) {
     const auto& oldArg = m_builder.getOpForOperand(expr, i);
+    if (!oldArg)
+      continue;
     const auto& newArg = m_builder.getOp(rewriteOp(expr, oldArg, count, conditions, depth));
 
     if (oldArg.getDef() != newArg.getDef()) {

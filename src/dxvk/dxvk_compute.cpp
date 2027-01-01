@@ -121,7 +121,7 @@ namespace dxvk {
 
     VkPipeline pipeline = VK_NULL_HANDLE;
     VkResult vr = vk->vkCreateComputePipelines(vk->device(),
-          VK_NULL_HANDLE, 1, &info, nullptr, &pipeline);
+          m_device->pipelineCache(), 1, &info, nullptr, &pipeline);
 
     if (vr != VK_SUCCESS) {
       Logger::err(str::format("DxvkComputePipeline: Failed to compile pipeline: ", vr));
@@ -129,6 +129,7 @@ namespace dxvk {
       return VK_NULL_HANDLE;
     }
 
+    m_device->markPipelineCacheDirty();
     return pipeline;
   }
 

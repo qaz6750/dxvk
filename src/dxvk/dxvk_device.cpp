@@ -44,6 +44,7 @@ namespace dxvk {
     if (!m_disableExtraThreads && m_shaderCacheEnabled)
       m_shaderCache = DxvkShaderCache::getInstance();
 
+    initPipelineCache();
     logBindingModel();
   }
   
@@ -69,6 +70,16 @@ namespace dxvk {
     // Stop workers explicitly in order to prevent
     // access to structures that are being destroyed.
     m_objects.pipelineManager().stopWorkerThreads();
+
+    {
+      std::lock_guard<dxvk::mutex> lock(m_shaderCacheLock);
+      flushPipelineCacheLocked();
+    }
+
+    if (m_pipelineCache) {
+      m_vkd->vkDestroyPipelineCache(m_vkd->device(), m_pipelineCache, nullptr);
+      m_pipelineCache = VK_NULL_HANDLE;
+    }
   }
 
 
@@ -326,11 +337,12 @@ namespace dxvk {
     VkPipeline pipeline = VK_NULL_HANDLE;
 
     VkResult vr = m_vkd->vkCreateComputePipelines(m_vkd->device(),
-      VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &pipeline);
+      m_pipelineCache, 1, &pipelineInfo, nullptr, &pipeline);
 
     if (vr)
       throw DxvkError(str::format("Failed to create built-in compute pipeline: ", vr));
 
+    markPipelineCacheDirty();
     return pipeline;
   }
 
@@ -499,11 +511,12 @@ namespace dxvk {
     VkPipeline pipeline = VK_NULL_HANDLE;
 
     VkResult vr = m_vkd->vkCreateGraphicsPipelines(m_vkd->device(),
-      VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &pipeline);
+      m_pipelineCache, 1, &pipelineInfo, nullptr, &pipeline);
 
     if (vr)
       throw DxvkError(str::format("Failed to create built-in graphics pipeline: ", vr));
 
+    markPipelineCacheDirty();
     return pipeline;
   }
 
@@ -526,13 +539,114 @@ namespace dxvk {
   }
   
   
+  void DxvkDevice::initPipelineCache() {
+    if (!m_shaderCacheEnabled)
+      return;
+
+    const auto& props = m_properties.core.properties;
+    const char tag[] = "turnip.vkpipelinecache.v1";
+    m_pipelineCacheKey.clear();
+    auto append = [this](const void* data, size_t size) {
+      const auto* bytes = static_cast<const uint8_t*>(data);
+      m_pipelineCacheKey.insert(m_pipelineCacheKey.end(), bytes, bytes + size);
+    };
+    append(tag, sizeof(tag) - 1u);
+    append(&props.vendorID, sizeof(props.vendorID));
+    append(&props.deviceID, sizeof(props.deviceID));
+    append(&props.driverVersion, sizeof(props.driverVersion));
+    append(props.pipelineCacheUUID, sizeof(props.pipelineCacheUUID));
+
+    VkPipelineCacheCreateInfo info = { VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
+    VkResult vr = m_vkd->vkCreatePipelineCache(m_vkd->device(), &info, nullptr, &m_pipelineCache);
+    if (vr != VK_SUCCESS) {
+      Logger::warn(str::format("DxvkDevice: Failed to create VkPipelineCache: ", vr));
+      m_pipelineCache = VK_NULL_HANDLE;
+    }
+  }
+
+
+  void DxvkDevice::loadPipelineCacheLocked() {
+    if (!m_pipelineCache || !m_externalShaderCache || !m_externalShaderCache->getValue
+     || m_pipelineCacheKey.empty())
+      return;
+
+    constexpr size_t MaxPipelineCacheBytes = 64u * 1024u * 1024u;
+    size_t valueLen = 0u;
+    int32_t status = m_externalShaderCache->getValue(
+      m_pipelineCacheKey.data(), m_pipelineCacheKey.size(), nullptr, &valueLen);
+    if (status != 0 || !valueLen || valueLen > MaxPipelineCacheBytes)
+      return;
+
+    std::vector<uint8_t> data(valueLen);
+    status = m_externalShaderCache->getValue(
+      m_pipelineCacheKey.data(), m_pipelineCacheKey.size(), data.data(), &valueLen);
+    if (status != 0 || !valueLen || valueLen > data.size())
+      return;
+
+    VkPipelineCacheCreateInfo info = { VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
+    info.initialDataSize = valueLen;
+    info.pInitialData = data.data();
+
+    VkPipelineCache loaded = VK_NULL_HANDLE;
+    VkResult vr = m_vkd->vkCreatePipelineCache(m_vkd->device(), &info, nullptr, &loaded);
+    if (vr != VK_SUCCESS || !loaded) {
+      Logger::warn(str::format("DxvkDevice: Ignoring invalid cached VkPipelineCache: ", vr));
+      return;
+    }
+
+    vr = m_vkd->vkMergePipelineCaches(m_vkd->device(), m_pipelineCache, 1u, &loaded);
+    m_vkd->vkDestroyPipelineCache(m_vkd->device(), loaded, nullptr);
+    if (vr != VK_SUCCESS) {
+      Logger::warn(str::format("DxvkDevice: Failed to merge cached VkPipelineCache: ", vr));
+      return;
+    }
+
+    m_pipelineCacheHash = bit::fnv1a_hash(data.data(), valueLen);
+    m_pipelineCacheDirty.store(false, std::memory_order_release);
+  }
+
+
+  void DxvkDevice::flushPipelineCacheLocked() {
+    if (!m_pipelineCache || !m_externalShaderCache || !m_externalShaderCache->storeValue
+     || m_pipelineCacheKey.empty() || !m_pipelineCacheDirty.load(std::memory_order_acquire))
+      return;
+
+    constexpr size_t MaxPipelineCacheBytes = 64u * 1024u * 1024u;
+    size_t dataSize = 0u;
+    VkResult vr = m_vkd->vkGetPipelineCacheData(m_vkd->device(), m_pipelineCache, &dataSize, nullptr);
+    if (vr != VK_SUCCESS || !dataSize || dataSize > MaxPipelineCacheBytes)
+      return;
+
+    std::vector<uint8_t> data(dataSize);
+    vr = m_vkd->vkGetPipelineCacheData(m_vkd->device(), m_pipelineCache, &dataSize, data.data());
+    if (vr != VK_SUCCESS || !dataSize || dataSize > data.size())
+      return;
+
+    uint64_t hash = bit::fnv1a_hash(data.data(), dataSize);
+    if (hash == m_pipelineCacheHash) {
+      m_pipelineCacheDirty.store(false, std::memory_order_release);
+      return;
+    }
+
+    int32_t status = m_externalShaderCache->storeValue(
+      m_pipelineCacheKey.data(), m_pipelineCacheKey.size(), data.data(), dataSize);
+    if (status == 0) {
+      m_pipelineCacheHash = hash;
+      m_pipelineCacheDirty.store(false, std::memory_order_release);
+    }
+  }
+
+
   void DxvkDevice::setExternalShaderCache(
     const DxvkExternalShaderCache&        cache) {
     std::lock_guard<dxvk::mutex> lock(m_shaderCacheLock);
-    if (cache)
+    flushPipelineCacheLocked();
+    if (cache) {
       m_externalShaderCache = std::make_unique<DxvkExternalShaderCache>(cache);
-    else
+      loadPipelineCacheLocked();
+    } else {
       m_externalShaderCache.reset();
+    }
   }
 
 

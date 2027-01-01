@@ -533,6 +533,21 @@ namespace dxvk {
       const DxvkExternalShaderCache&        cache);
 
     /**
+     * \brief Returns the device Vulkan pipeline cache
+     * \returns Pipeline cache handle, or \c VK_NULL_HANDLE if unavailable
+     */
+    VkPipelineCache pipelineCache() const {
+      return m_pipelineCache;
+    }
+
+    /**
+     * \brief Marks the Vulkan pipeline cache as having new entries
+     */
+    void markPipelineCacheDirty() {
+      m_pipelineCacheDirty.store(true, std::memory_order_release);
+    }
+
+    /**
      * \brief Imports a buffer
      *
      * \param [in] createInfo Buffer create info
@@ -789,6 +804,14 @@ namespace dxvk {
     std::unique_ptr<DxvkExternalShaderCache> m_externalShaderCache;
     bool                        m_shaderCacheEnabled = false;
     Rc<DxvkShaderCache>         m_shaderCache;
+    VkPipelineCache             m_pipelineCache = VK_NULL_HANDLE;
+    std::atomic<bool>           m_pipelineCacheDirty = { false };
+    uint64_t                    m_pipelineCacheHash = 0u;
+    std::vector<uint8_t>        m_pipelineCacheKey;
+
+    void initPipelineCache();
+    void loadPipelineCacheLocked();
+    void flushPipelineCacheLocked();
 
     DxvkDevicePerfHints getPerfHints();
 

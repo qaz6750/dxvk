@@ -252,10 +252,12 @@ namespace dxvk {
     info.basePipelineIndex    = -1;
 
     VkResult vr = vk->vkCreateGraphicsPipelines(vk->device(),
-      VK_NULL_HANDLE, 1, &info, nullptr, &m_pipeline);
+      m_device->pipelineCache(), 1, &info, nullptr, &m_pipeline);
 
     if (vr)
       throw DxvkError("Failed to create vertex input pipeline library");
+
+    m_device->markPipelineCacheDirty();
   }
 
 
@@ -563,10 +565,12 @@ namespace dxvk {
     info.basePipelineIndex    = -1;
 
     VkResult vr = vk->vkCreateGraphicsPipelines(vk->device(),
-      VK_NULL_HANDLE, 1, &info, nullptr, &m_pipeline);
+      m_device->pipelineCache(), 1, &info, nullptr, &m_pipeline);
 
     if (vr)
       throw DxvkError("Failed to create vertex input pipeline library");
+
+    m_device->markPipelineCacheDirty();
   }
 
 
@@ -1430,10 +1434,12 @@ namespace dxvk {
       flags.pNext = std::exchange(info.pNext, &flags);
 
     VkPipeline pipeline = VK_NULL_HANDLE;
-    VkResult vr = vk->vkCreateGraphicsPipelines(vk->device(), VK_NULL_HANDLE, 1, &info, nullptr, &pipeline);
+    VkResult vr = vk->vkCreateGraphicsPipelines(vk->device(), m_device->pipelineCache(), 1, &info, nullptr, &pipeline);
 
     if (vr && vr != VK_PIPELINE_COMPILE_REQUIRED_EXT)
       Logger::err(str::format("DxvkGraphicsPipeline: Failed to create base pipeline: ", vr));
+    else if (vr == VK_SUCCESS)
+      m_device->markPipelineCacheDirty();
 
     return pipeline;
   }
@@ -1535,13 +1541,14 @@ namespace dxvk {
       flags.pNext = std::exchange(info.pNext, &flags);
 
     VkPipeline pipeline = VK_NULL_HANDLE;
-    VkResult vr = vk->vkCreateGraphicsPipelines(vk->device(), VK_NULL_HANDLE, 1, &info, nullptr, &pipeline);
+    VkResult vr = vk->vkCreateGraphicsPipelines(vk->device(), m_device->pipelineCache(), 1, &info, nullptr, &pipeline);
 
     if (vr != VK_SUCCESS) {
       Logger::err(str::format("DxvkGraphicsPipeline: Failed to compile pipeline: ", vr));
       return std::make_pair(vr, VK_NULL_HANDLE);
     }
 
+    m_device->markPipelineCacheDirty();
     return std::make_pair(vr, pipeline);
   }
 

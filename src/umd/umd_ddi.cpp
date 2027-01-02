@@ -3613,7 +3613,7 @@ HRESULT createDdiDevice(const dxvk::umd::AdapterIdentity& adapter, D3D10DDIARG_C
   }
   device->memory.initialize(native->hRTDevice.handle, *native->pKTCallbacks,
     native->DXGIBaseDDI.pDXGIBaseCallbacks, adapter.gpuPublish, native->Interface >= D3DWDDM2_1_DDI_INTERFACE_VERSION,
-    adapter.copyNode);
+    adapter.copyNode, adapter.publishOrdered);
 
   const HRESULT hr = device->service->run([&] {
     const bool disableExtraThreads = native->Flags & D3D10DDI_CREATEDEVICE_FLAG_DISABLE_EXTRA_THREAD_CREATION;

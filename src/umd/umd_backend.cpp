@@ -28,8 +28,8 @@ bool hasSharedImageMapping(ID3D11Texture2D* texture) {
 }
 
 HRESULT getSharedImageMapping(ID3D11DeviceContext* context, ID3D11Texture2D* texture,
-                              bool read, D3D11_MAPPED_SUBRESOURCE* mapping) noexcept {
-  try { return static_cast<D3D11ImmediateContext*>(context)->GetSharedImageMapping(texture, read, mapping); }
+                              bool read, D3D11_MAPPED_SUBRESOURCE* mapping, bool wait) noexcept {
+  try { return static_cast<D3D11ImmediateContext*>(context)->GetSharedImageMapping(texture, read, mapping, wait); }
   catch (...) { return DXGI_ERROR_DEVICE_REMOVED; }
 }
 

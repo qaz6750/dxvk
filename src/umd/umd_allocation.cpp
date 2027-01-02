@@ -188,7 +188,7 @@ void RuntimeAllocation::swapIdentity(RuntimeAllocation& other) {
 }
 void RuntimeMemory::initialize(HANDLE rtDevice, const D3DDDI_DEVICECALLBACKS& cb,
                                const DXGI_DDI_BASE_CALLBACKS* dxgiCallbacks, bool allowPublish, bool syncTokens,
-                               UINT copyNodeOrdinal) {
+                               UINT copyNodeOrdinal, bool allowPublishOrdered) {
   if (!tracing) {
     retainProvider();
     tracing = true;
@@ -210,6 +210,7 @@ void RuntimeMemory::initialize(HANDLE rtDevice, const D3DDDI_DEVICECALLBACKS& cb
     callbacks.pfnRenderCb = cb.pfnRenderCb;
     callbacks.pfnSignalSynchronizationObject2Cb = cb.pfnSignalSynchronizationObject2Cb;
     gpuPublish = cb.pfnRenderCb && cb.pfnSignalSynchronizationObject2Cb && residencyReady;
+    publishOrdered = gpuPublish && copyNode != 0 && allowPublishOrdered;
   }
   if (!dxgi) callbacks.pfnPresentCb = cb.pfnPresentCb;
   callbacks.pfnAllocateCb = cb.pfnAllocateCb;
@@ -589,9 +590,15 @@ HRESULT RuntimeMemory::publishGpu(RuntimeAllocation& out, ID3D11DeviceContext* c
   if (!copyEvent) return S_FALSE;
 
   D3D11_MAPPED_SUBRESOURCE pixels = {};
-  hr = getSharedImageMapping(ctx, image, true, &pixels);
+  const bool fastOrdered = publishOrdered && binding->publishSource != 0;
+  hr = getSharedImageMapping(ctx, image, true, &pixels, !fastOrdered);
   if (!live()) return DXGI_ERROR_DEVICE_REMOVED;
   if (hr != S_OK) return hr;
+  if (fastOrdered && (binding->publishAddress != pixels.pData || binding->publishPitch != pixels.RowPitch)) {
+    hr = getSharedImageMapping(ctx, image, true, &pixels, true);
+    if (!live()) return DXGI_ERROR_DEVICE_REMOVED;
+    if (hr != S_OK) return hr;
+  }
   const auto address = uint64_t(reinterpret_cast<uintptr_t>(pixels.pData));
   const auto bytes = uint64_t(pixels.RowPitch) * layout.height;
   const bool alternateRows = ((pixels.RowPitch | layout.pitch) & 63) != 0;
@@ -673,7 +680,7 @@ HRESULT RuntimeMemory::publishGpu(RuntimeAllocation& out, ID3D11DeviceContext* c
   copyBuffers = render;
   if (!live()) return DXGI_ERROR_DEVICE_REMOVED;
   if (unsupportedCopy(hr)) {
-    gpuPublish = false;
+    gpuPublish = publishOrdered = false;
     const HRESULT retired = dropPublishSource(*binding);
     if (!live() || FAILED(retired)) return DXGI_ERROR_DEVICE_REMOVED;
     return S_FALSE;
@@ -689,7 +696,7 @@ HRESULT RuntimeMemory::publishGpu(RuntimeAllocation& out, ID3D11DeviceContext* c
   if (hr == S_OK && WaitForSingleObject(copyEvent, 5000) == WAIT_OBJECT_0) return S_OK;
   // The copy was accepted. Retire its source synchronously before the
   // producer can reuse it, including when the runtime rejects the signal.
-  gpuPublish = false;
+  gpuPublish = publishOrdered = false;
   const HRESULT retired = dropPublishSource(*binding);
   if (!live() || FAILED(retired)) return DXGI_ERROR_DEVICE_REMOVED;
   if (unsupportedCopy(hr)) return S_OK;

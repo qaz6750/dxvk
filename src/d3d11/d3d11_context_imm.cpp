@@ -516,19 +516,23 @@ namespace dxvk {
   }
 
   HRESULT D3D11ImmediateContext::GetSharedImageMapping(ID3D11Texture2D* resource,
-          bool read, D3D11_MAPPED_SUBRESOURCE* mapping) {
+          bool read, D3D11_MAPPED_SUBRESOURCE* mapping, bool wait) {
     D3D10DeviceLock lock = LockContext();
     auto texture = GetCommonTexture(resource);
     if (!texture->Desc()->PreferMappedTransfer || texture->GetMapMode() != D3D11_COMMON_TEXTURE_MAP_MODE_DIRECT)
       return E_INVALIDARG;
 
     m_parent->FlushInitCommands();
-    if (m_injectedChunks.load(std::memory_order_acquire) != m_flushedInjections)
-      ExecuteFlush(GpuFlushType::ImplicitSynchronization, nullptr, false);
-    m_device->pollCompletions();
-    if (!WaitForResource(*texture->GetImage(), DxvkCsThread::SynchronizeAll,
-                         read ? D3D11_MAP_READ : D3D11_MAP_WRITE, 0))
-      return DXGI_ERROR_WAS_STILL_DRAWING;
+    if (m_injectedChunks.load(std::memory_order_acquire) != m_flushedInjections || (!wait && GetPendingCsChunks()))
+      ExecuteFlush(GpuFlushType::ImplicitSynchronization, nullptr, !wait);
+    else if (!wait)
+      m_device->waitForSubmission(m_submissionId);
+    if (wait) {
+      m_device->pollCompletions();
+      if (!WaitForResource(*texture->GetImage(), DxvkCsThread::SynchronizeAll,
+                           read ? D3D11_MAP_READ : D3D11_MAP_WRITE, 0))
+        return DXGI_ERROR_WAS_STILL_DRAWING;
+    }
     HRESULT hr = m_parent->GetDeviceRemovedReason();
     if (FAILED(hr)) return hr;
     auto layout = texture->GetSubresourceLayout(VK_IMAGE_ASPECT_COLOR_BIT, 0);

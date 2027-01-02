@@ -30,7 +30,7 @@ namespace dxvk {
     void QueueRuntimeWait(std::function<bool()> wait);
     HRESULT FlushRuntimeSubmission(bool waitForCompletion = false);
     HRESULT GetSharedImageMapping(ID3D11Texture2D* texture, bool read,
-                                  D3D11_MAPPED_SUBRESOURCE* mapping);
+                                  D3D11_MAPPED_SUBRESOURCE* mapping, bool wait = true);
 
     
     D3D11ImmediateContext(

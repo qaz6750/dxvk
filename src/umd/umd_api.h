@@ -20,7 +20,7 @@ HRESULT createSharedTexture(ID3D11Device* device, const D3D11_TEXTURE2D_DESC& de
                             const D3D11_SUBRESOURCE_DATA* data, ID3D11Texture2D** texture);
 bool hasSharedImageMapping(ID3D11Texture2D* texture);
 HRESULT getSharedImageMapping(ID3D11DeviceContext* context, ID3D11Texture2D* texture,
-                              bool read, D3D11_MAPPED_SUBRESOURCE* mapping) noexcept;
+                              bool read, D3D11_MAPPED_SUBRESOURCE* mapping, bool wait = true) noexcept;
 // Query the same Vulkan attachment limits used to build the format support flags.
 HRESULT getAttachmentFormatSupport(ID3D11Device* device, DXGI_FORMAT format,
                                    UINT* support, UINT* sampleCounts);

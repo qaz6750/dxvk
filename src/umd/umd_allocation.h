@@ -70,7 +70,7 @@ public:
   using Live = std::function<bool()>;
   void initialize(HANDLE device, const D3DDDI_DEVICECALLBACKS& callbacks,
                   const DXGI_DDI_BASE_CALLBACKS* dxgi, bool gpuPublish = false, bool syncTokens = false,
-                  UINT copyNodeOrdinal = 0);
+                  UINT copyNodeOrdinal = 0, bool allowPublishOrdered = false);
   bool available() const { return device && !closing && (dxgi ? dxgi->pfnPresentCb != nullptr : callbacks.pfnPresentCb != nullptr); }
   bool primaryAvailable() const { return available() && callbacks.pfnSetDisplayModeCb; }
   HRESULT allocate(RuntimeAllocation& out, HANDLE resource, UINT width, UINT height,
@@ -119,7 +119,7 @@ private:
   HANDLE copyContext = nullptr;
   D3DDDICB_CREATECONTEXT* pendingCopy = nullptr;
   D3DDDICB_RENDER copyBuffers = {};
-  bool gpuPublish = false, copying = false;
+  bool gpuPublish = false, publishOrdered = false, copying = false;
   D3DDDI_DEVICECALLBACKS callbacks = {};
   const DXGI_DDI_BASE_CALLBACKS* dxgi = nullptr;
   std::list<std::shared_ptr<VidmmSurface>> surfaces;

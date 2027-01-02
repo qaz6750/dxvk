@@ -46,9 +46,19 @@ namespace dxvk {
     if (this_thread::isInModuleDetachment())
       return;
 
-    ExecuteFlush(GpuFlushType::ExplicitFlush, nullptr, true);
-    SynchronizeCsThread(DxvkCsThread::SynchronizeAll);
-    SynchronizeDevice();
+    // Inline CS execution (disableExtraThreads) can throw DxvkError if the
+    // Vulkan device became lost or ran out of memory before submission.
+    // Never let an exception escape a destructor and abort the host process.
+    try {
+      if (m_device->getDeviceStatus() == VK_SUCCESS)
+        ExecuteFlush(GpuFlushType::ExplicitFlush, nullptr, true);
+      SynchronizeCsThread(DxvkCsThread::SynchronizeAll);
+      SynchronizeDevice();
+    } catch (const DxvkError& e) {
+      Logger::err(str::format("D3D11ImmediateContext: Teardown flush failed: ", e.message()));
+    } catch (...) {
+      Logger::err("D3D11ImmediateContext: Teardown flush failed with unknown exception");
+    }
   }
   
   
